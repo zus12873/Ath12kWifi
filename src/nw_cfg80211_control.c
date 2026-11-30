@@ -72,8 +72,8 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
   size_t ie_offset = ssid_offset + (ssid_bytes / 33) * sizeof(struct cfg80211_ssid);
   struct cfg80211_scan_request_int *request = kzalloc(ie_offset + ie_bytes, GFP_KERNEL);
   if (!request) return -ENOMEM;
-  request->req.ssids = (void *)((u8 *)request + ssid_offset);
   request->req.n_ssids = ssid_bytes / 33;
+  request->req.ssids = request->req.n_ssids ? (void *)((u8 *)request + ssid_offset) : NULL;
   for (unsigned i = 0; i < request->req.n_ssids; i++) {
     if (ssids[i * 33] > IEEE80211_MAX_SSID_LEN) { kfree(request); return -EINVAL; }
     request->req.ssids[i].ssid_len = ssids[i * 33];
@@ -111,13 +111,13 @@ static int snapshot_build(struct cfg80211_registered_device *rdev) {
   size_t memory = 0; unsigned count = 0;
   int result = 0;
   rcu_read_lock(); spin_lock_bh(&rdev->bss_lock);
+  cfg80211_bss_expire(rdev);
   struct cfg80211_internal_bss *entry;
   list_for_each_entry(entry, &rdev->bss_list, list) {
     const struct cfg80211_bss_ies *ies = rcu_dereference(entry->pub.ies);
-    if (!ies || !entry->pub.channel) continue;
-    if (count == 256 || ies->len > 7800 || memory + sizeof(struct bss_snapshot) + ies->len + 192 > 512 * 1024) {
-      result = -ENOBUFS; break;
-    }
+    if (!ies || !entry->pub.channel || ies->len > 7800) continue;
+    if (count == 256 || memory + sizeof(struct bss_snapshot) + ies->len + 192 > 512 * 1024)
+      break;
     struct bss_snapshot *item = kmalloc(sizeof(*item) + ies->len + 192, GFP_ATOMIC);
     if (!item) { result = -ENOMEM; break; }
     struct nw_control_builder b;

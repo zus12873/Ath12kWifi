@@ -24,7 +24,7 @@ static unsigned reads, releases, receives, wireless_events;
 static bool fail_allocation;
 static u8 ethernet[1600], last_wireless[8192];
 static size_t last_wireless_length;
-static u8 last_scan_request[256];
+static u8 last_scan_request[512];
 static size_t last_scan_request_length;
 static unsigned scan_requests_sent;
 static struct { void *allocation, *stack[8]; size_t length; int depth; } live[4096];
@@ -128,12 +128,13 @@ static void data_boundary(struct net_device *dev) {
 }
 static int copy_message(void *source, void *target, size_t length) { memcpy(target, source, length); return 0; }
 static void scan_completed(void) { scan_completions++; }
-static unsigned join_completions, signal_updates;
-static int join_result;
+static unsigned join_completions, signal_updates, link_losses;
+static int join_result, last_link_loss_reason;
 static void joined(int result) { join_completions++; join_result = result; }
+static void lost_link(int reason) { link_losses++; last_link_loss_reason = reason; }
 static void signal_changed(const struct nw_wifi_status *copy) { assert(copy->state == NW_STA_UP && copy->signal_dbm < 0); signal_updates++; }
 static void join_completion_and_signal(void) {
-  const struct nw_wifi_events callbacks = {.connect_done = joined, .link_update = signal_changed}; nw_wifi_set_events(&callbacks);
+  const struct nw_wifi_events callbacks = {.connect_done = joined, .link_lost = lost_link, .link_update = signal_changed}; nw_wifi_set_events(&callbacks);
   const u8 name[] = "timeout", address[] = {2,3,4,5,6,7}, other[] = {2,3,4,5,6,8};
   assert(!nw_wifi_connect(name, sizeof(name) - 1, NULL, NULL, 0));
   ticks += 29999; nw_mainline_run(); assert(join_waiting && !join_completions);
@@ -156,6 +157,11 @@ static void join_completion_and_signal(void) {
   nw_mainline_signal_update(address, 0); nw_mainline_signal_update(address, -200);
   assert(signal_updates == 1 && status.signal_dbm == -40);
   ticks += 30001; nw_mainline_run(); assert(join_completions == 2 && status.state == NW_STA_UP);
+  /* Involuntary disconnect notifies link_lost and queues DISCONNECT_REQUEST to stop standby scan storms. */
+  assert(!nw_control_begin(&builder, bytes, sizeof(bytes), NW_CONTROL_EVENT, NW_CONTROL_DISCONNECTED, 0, 1, 1, 0));
+  assert(!nw_control_put_u32(&builder, NW_CONTROL_ATTR_REASON, 4));
+  assert(!nw_control_decode(bytes, builder.length, &view)); event(NW_CONTROL_DISCONNECTED, 0, &view);
+  assert(link_losses == 1 && last_link_loss_reason == 4 && status.state == NW_STA_IDLE && ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
   nw_wifi_disconnect(); nw_mainline_run();
 }
 static void join_channel_hint(void) {
@@ -252,9 +258,25 @@ static void scan_frequencies_reach_the_supplicant(void) {
   assert(frequencies && length == 4 && get_unaligned_le32(frequencies) == 2437);
   const u8 *ssid = sent_scan_attribute(NW_CONTROL_ATTR_SSID, &length); assert(ssid && length == 6 && !memcmp(ssid, name, 6));
   ticks += 12001; nw_mainline_run();
-  /* A plain scan names no channel; more channels than the request holds are refused, the caller scans every band instead. */
+  /* A plain scan names no channel; a targeted scan arriving while an all-band scan is running is queued, not dropped. */
   assert(!nw_wifi_scan(NULL, 0)); nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
-  assert(!sent_scan_attribute(NW_CONTROL_ATTR_SCAN_FREQUENCIES, &length));
+  assert(!sent_scan_attribute(NW_CONTROL_ATTR_SCAN_FREQUENCIES, &length) && scan_waiting && active_scan_unscoped);
+  assert(!nw_wifi_scan_frequencies(name, 6, two, ARRAY_SIZE(two)));
+  event(NW_CONTROL_SCAN_DONE, 0, NULL);
+  assert(scan_waiting && !active_scan_unscoped && ui.operation == NW_CONTROL_SCAN_REQUEST);
+  nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
+  frequencies = sent_scan_attribute(NW_CONTROL_ATTR_SCAN_FREQUENCIES, &length);
+  assert(frequencies && length == 8 && get_unaligned_le32(frequencies) == 2437 && get_unaligned_le32(frequencies + 4) == 5180);
+  ssid = sent_scan_attribute(NW_CONTROL_ATTR_SSID, &length); assert(ssid && length == 6 && !memcmp(ssid, name, 6));
+  ticks += 12001; nw_mainline_run();
+  /* All 64 frequencies reach the supplicant; 65 are refused so the caller scans every band instead. */
+  u32 max_freqs[NW_WIFI_SCAN_FREQUENCIES_MAX];
+  for (unsigned i = 0; i < ARRAY_SIZE(max_freqs); i++) max_freqs[i] = 2412 + 5 * (i % 13) + (i >= 13 ? 2768 + 20 * (i - 13) : 0);
+  assert(!nw_wifi_scan_frequencies(NULL, 0, max_freqs, ARRAY_SIZE(max_freqs)));
+  nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
+  frequencies = sent_scan_attribute(NW_CONTROL_ATTR_SCAN_FREQUENCIES, &length);
+  assert(frequencies && length == NW_WIFI_SCAN_FREQUENCIES_MAX * 4 && get_unaligned_le32(frequencies) == max_freqs[0] &&
+         get_unaligned_le32(frequencies + (NW_WIFI_SCAN_FREQUENCIES_MAX - 1) * 4) == max_freqs[NW_WIFI_SCAN_FREQUENCIES_MAX - 1]);
   ticks += 12001; nw_mainline_run();
   u32 many[NW_WIFI_SCAN_FREQUENCIES_MAX + 1]; for (unsigned i = 0; i < ARRAY_SIZE(many); i++) many[i] = 2412 + 5 * (i % 13);
   assert(nw_wifi_scan_frequencies(NULL, 0, many, ARRAY_SIZE(many)) == -EINVAL);
