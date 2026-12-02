@@ -125,6 +125,7 @@ static void ready(struct net_device *dev) {
 }
 static void clear_connection(unsigned state) {
   status.tx_rate_100kbps = 0;
+  status.phy_mode = NW_PHY_NONE; status.mcs = 0; status.nss = 0; status.bw_code = NW_BW_UNKNOWN;
   status.state = state; memset(status.bssid, 0, sizeof(status.bssid));
   status.ssid_len = 0; memset(status.ssid, 0, sizeof(status.ssid)); status.freq_mhz = 0; status.signal_dbm = 0;
 }
@@ -132,7 +133,7 @@ static void promote_queued_scan_locked(void) {
   if (queued_scan.operation != NW_CONTROL_SCAN_REQUEST || ui.operation ||
       !radio.enabled || radio.pending || status.state >= NW_STA_AUTH) return;
   ui = queued_scan; memzero_explicit(&queued_scan, sizeof(queued_scan));
-  active_scan_unscoped = false; scan_waiting = true; scan_deadline = lx_now_ms() + 12000;
+  active_scan_unscoped = false; scan_waiting = true; scan_deadline = lx_now_ms() + 20000;
 }
 static void event(unsigned operation, int result, const struct nw_control_view *view) {
   if (stopping) return;
@@ -254,7 +255,7 @@ int nw_wifi_scan_frequencies(const u8 *ssid, size_t length, const u32 *mhz, size
       if (ui.operation == NW_CONTROL_SCAN_REQUEST && !ui.scan_frequency_count) {
         ui.ssid_length = length; memset(ui.ssid, 0, sizeof(ui.ssid)); if (length) memcpy(ui.ssid, ssid, length);
         ui.scan_frequency_count = count; for (size_t i = 0; i < count; i++) ui.scan_frequencies[i] = mhz[i];
-        active_scan_unscoped = false; scan_deadline = lx_now_ms() + 12000;
+        active_scan_unscoped = false; scan_deadline = lx_now_ms() + 20000;
       } else if (active_scan_unscoped) {
         memzero_explicit(&queued_scan, sizeof(queued_scan)); queued_scan.operation = NW_CONTROL_SCAN_REQUEST;
         queued_scan.ssid_length = length; if (length) memcpy(queued_scan.ssid, ssid, length);
@@ -268,7 +269,7 @@ int nw_wifi_scan_frequencies(const u8 *ssid, size_t length, const u32 *mhz, size
     ui.ssid_length = length; if (length) memcpy(ui.ssid, ssid, length);
     ui.scan_frequency_count = count; for (size_t i = 0; i < count; i++) ui.scan_frequencies[i] = mhz[i];
     memzero_explicit(&queued_scan, sizeof(queued_scan));
-    scan_waiting = true; active_scan_unscoped = !count; scan_deadline = lx_now_ms() + 12000;
+    scan_waiting = true; active_scan_unscoped = !count; scan_deadline = lx_now_ms() + 20000;
   } else scan_ack_pending = true;
   lx_shared_spin_unlock(&boundary_lock); return 0;
 }
@@ -327,6 +328,14 @@ void nw_wifi_status_get(struct nw_wifi_status *out) { lx_shared_spin_lock(&bound
 void nw_mainline_rate_update(const u8 *bssid, unsigned rate) {
   lx_shared_spin_lock(&boundary_lock);
   if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) status.tx_rate_100kbps = rate;
+  lx_shared_spin_unlock(&boundary_lock);
+}
+void nw_mainline_link_info_update(const u8 *bssid, unsigned rate, u8 phy_mode, u8 mcs, u8 nss, u8 bw_code) {
+  lx_shared_spin_lock(&boundary_lock);
+  if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) {
+    status.tx_rate_100kbps = rate;
+    status.phy_mode = phy_mode; status.mcs = mcs; status.nss = nss; status.bw_code = bw_code;
+  }
   lx_shared_spin_unlock(&boundary_lock);
 }
 void nw_mainline_signal_update(const u8 *bssid, int signal) {
