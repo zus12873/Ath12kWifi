@@ -200,9 +200,9 @@ static void power_and_scan_ordering(struct net_device *dev) {
   assert(scan_waiting && ui.operation == NW_CONTROL_SCAN_REQUEST); /* No user daemon has connected yet. */
   assert(!nw_wifi_scan(NULL, 0)); ticks += 20001; nw_mainline_run();
   assert(!scan_waiting && !ui.operation && scan_completions == 1);
-  nw_wifi_disconnect(); assert(!nw_wifi_scan(NULL, 0) && ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
-  nw_mainline_run(); assert(scan_completions == 2); /* Scan cannot replace a queued disconnect either. */
-  nw_wifi_power(1); nw_mainline_run();
+  nw_wifi_disconnect(); assert(nw_wifi_teardown_pending() && !nw_wifi_scan(NULL, 0) && ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
+  nw_mainline_run(); assert(scan_completions == 2 && !nw_wifi_teardown_pending()); /* Scan cannot replace a queued disconnect either. */
+  nw_wifi_power(1); assert(nw_wifi_teardown_pending()); nw_mainline_run(); assert(!nw_wifi_teardown_pending());
 }
 static void notification_boundary(struct net_device *dev) {
   uint64_t session; assert(!nw_wifi_control_attach(&session));
@@ -226,6 +226,11 @@ static void notification_boundary(struct net_device *dev) {
     at += aligned; remaining -= aligned;
   }
   assert(found && !remaining);
+  /* With a live control owner, disconnect stays pending until nw_mainline_run drains begin_attempt + event_send. */
+  nw_wifi_disconnect();
+  assert(nw_wifi_teardown_pending() && ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
+  nw_mainline_run(); nw_wifi_control_poll(); lx_pump();
+  assert(!nw_wifi_teardown_pending() && !ui.operation);
   struct sk_buff *old = nlmsg_new(32, GFP_KERNEL); assert(old);
   const struct genl_family family = {.id = 0x13, .version = 1};
   void *header = genlmsg_put(old, 0, 0, &family, 0, NL80211_CMD_NOTIFY_CQM); assert(header); genlmsg_end(old, header);
@@ -240,8 +245,8 @@ static const u8 *sent_scan_attribute(unsigned type, size_t *length) {
 static void scan_frequencies_reach_the_supplicant(void) {
   const u32 two[] = {2437, 5180}; size_t length = 0;
   unsigned before = scan_requests_sent;
-  /* The join cases end with a disconnect request that has no attempt to tear down here; it would hold the UI slot. */
-  assert(ui.operation == NW_CONTROL_DISCONNECT_REQUEST && !scan_waiting); memzero_explicit(&ui, sizeof(ui));
+  /* Disconnect requests with no attached control owner drain immediately instead of wedging the UI slot. */
+  assert(!ui.operation && !nw_wifi_teardown_pending() && !scan_waiting);
   uint64_t session; assert(!nw_wifi_control_attach(&session));
   u8 bytes[64]; struct nw_control_builder info;
   assert(!nw_control_begin(&info, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_INFO, 1, session, 0, 0));

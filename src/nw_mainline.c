@@ -50,6 +50,7 @@ struct tx_packet { struct tx_packet *next; unsigned length, epoch; void *context
 static struct tx_packet *tx_head, *tx_tail;
 static unsigned tx_count, tx_bytes, epoch;
 static bool stopping;
+static bool teardown_active;
 static bool scan_ack_pending;
 static struct nw_vdev_table p2p_vdevs;
 static struct nw_sta_coex_state p2p_coex;
@@ -264,7 +265,7 @@ static void event(unsigned operation, int result, const struct nw_control_view *
   lx_shared_spin_unlock(&boundary_lock);
 }
 int nw_mainline_init(void) {
-  spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false;
+  spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false; teardown_active = false;
   memzero_explicit(&ui, sizeof(ui)); memzero_explicit(&queued_scan, sizeof(queued_scan));
   bss_count = rx_drops = 0; scan_ack_pending = false;
   memset(&radio, 0, sizeof(radio)); radio.enabled = true;
@@ -345,6 +346,12 @@ void nw_wifi_disconnect(void) {
   clear_connection(radio.enabled ? NW_STA_IDLE : NW_STA_OFF); epoch++;
   sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
   lx_shared_spin_unlock(&boundary_lock);
+}
+int nw_wifi_teardown_pending(void) {
+  lx_shared_spin_lock(&boundary_lock);
+  int pending = !stopping && (radio.pending || teardown_active || ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
+  lx_shared_spin_unlock(&boundary_lock);
+  return pending;
 }
 void nw_wifi_power(int enabled) {
   lx_shared_spin_lock(&boundary_lock); memzero_explicit(&ui, sizeof(ui));
@@ -510,6 +517,7 @@ void nw_mainline_run(void) {
           (pending.has_bssid && nw_control_put(&b, NW_CONTROL_ATTR_BSSID, pending.bssid, ETH_ALEN));
       }
     } else if (!result && pending.operation == NW_CONTROL_DISCONNECT_REQUEST) {
+      lx_shared_spin_lock(&boundary_lock); teardown_active = true; lx_shared_spin_unlock(&boundary_lock);
       result = nw_cfg80211_begin_attempt();
       if (!result) nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
     } else if (!result && pending.operation == NW_CONTROL_SCAN_REQUEST) {
@@ -522,12 +530,15 @@ void nw_mainline_run(void) {
       }
     }
     if (!result) result = nw_cfg80211_event_send(&b);
-    if (!result) {
+    bool clear_ui = !result ||
+                    (pending.operation == NW_CONTROL_DISCONNECT_REQUEST && (result == -ENOTCONN || result == -ERFKILL));
+    if (clear_ui || pending.operation == NW_CONTROL_DISCONNECT_REQUEST) {
       lx_shared_spin_lock(&boundary_lock);
-      if (!memcmp(&ui, &pending, sizeof(ui))) {
+      if (pending.operation == NW_CONTROL_DISCONNECT_REQUEST) teardown_active = false;
+      if (clear_ui && !memcmp(&ui, &pending, sizeof(ui))) {
         memzero_explicit(&ui, sizeof(ui));
-        if (pending.operation == NW_CONTROL_SCAN_REQUEST && status.state == NW_STA_IDLE) status.state = NW_STA_SCANNING;
-        if (pending.operation == NW_CONTROL_JOIN_REQUEST) { status.state = NW_STA_AUTH; status.result = NW_RES_OK; epoch++; }
+        if (!result && pending.operation == NW_CONTROL_SCAN_REQUEST && status.state == NW_STA_IDLE) status.state = NW_STA_SCANNING;
+        if (!result && pending.operation == NW_CONTROL_JOIN_REQUEST) { status.state = NW_STA_AUTH; status.result = NW_RES_OK; epoch++; }
       }
       lx_shared_spin_unlock(&boundary_lock);
     }
@@ -541,7 +552,7 @@ void nw_mainline_poll(void) {
   if (nw_mainline_pending() && !stopping) queue_work(system_bh_wq, &transmit_work);
 }
 void nw_mainline_shutdown(void) {
-  lx_shared_spin_lock(&boundary_lock); stopping = true; join_waiting = false; active_scan_unscoped = false;
+  lx_shared_spin_lock(&boundary_lock); stopping = true; teardown_active = false; join_waiting = false; active_scan_unscoped = false;
   memzero_explicit(&ui, sizeof(ui)); memzero_explicit(&queued_scan, sizeof(queued_scan));
   clear_connection(NW_STA_OFF); epoch++;
   sync_p2p_coex_locked(); p2p_preempt_reason = NW_ROC_END_NONE;

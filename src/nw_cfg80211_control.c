@@ -402,7 +402,14 @@ static void closed(void *unused, uint64_t session) {
 int nw_cfg80211_begin_attempt(void) {
   if (!owner || !primary) return -ENOTCONN;
   if (!radio_enabled) return -ERFKILL;
-  rtnl_lock(); dev_close(primary); generation++; snapshot_free();
+  rtnl_lock(); dev_close(primary); netif_carrier_off(primary); generation++; snapshot_free(); rtnl_unlock();
+  /* Drain deferred mac80211/ath12k teardown work and RCU callbacks before
+   * reopening the interface so band switches match a clean power cycle. */
+  lx_pump();
+  rcu_barrier();
+  rtnl_lock();
+  if (!owner || !primary) { rtnl_unlock(); return -ENOTCONN; }
+  if (!radio_enabled) { rtnl_unlock(); return -ERFKILL; }
   int result = dev_open(primary, NULL); rtnl_unlock();
   return result;
 }

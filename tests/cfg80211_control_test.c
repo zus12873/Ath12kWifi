@@ -309,7 +309,11 @@ int main(void) {
   assert(exchange() == NW_CONTROL_OK && scans_seen == 2 && last_scan_ssids == 0 && last_scan_ssids_null); assert(rdev->scan_req);
   done = nl80211_build_scan_msg(rdev, &wdev, false); assert(done); nl80211_send_scan_msg(rdev, done);
   kfree(rdev->scan_req); rdev->scan_req = NULL; dev_put(dev);
+  /* Verify begin_attempt clears wedged TX subqueues and carrier across dev_close/dev_open. */
+  netif_stop_subqueue(dev, 0); netif_carrier_on(dev);
+  assert(__netif_subqueue_stopped(dev, 0) && netif_carrier_ok(dev));
   u64 previous = generation; assert(!nw_cfg80211_begin_attempt() && generation > previous && opens == 2 && stops == 1);
+  assert(!__netif_subqueue_stopped(dev, 0) && !netif_carrier_ok(dev));
   begin(NW_CONTROL_SET_PORT); nw_control_reply_state(&request, previous, 0);
   nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1); assert(exchange() == NW_CONTROL_STALE && ports == 1);
   assert(!nw_cfg80211_set_power(0) && stops == 2 && !netif_running(dev));

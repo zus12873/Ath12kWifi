@@ -82,6 +82,7 @@ int nw_wifi_bss_get(int i, struct nw_bss_info *out);                     /* 0 on
                                                                           * network was last heard, sleep included; 0 for the joined one */
 int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen);   /* pass NULL: open network */
 void nw_wifi_disconnect(void);
+int nw_wifi_teardown_pending(void);                 /* nonzero while a queued disconnect or radio power change has not drained */
 void nw_wifi_power(int enabled);                  /* queue radio on/off on the wireless worker */
 int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 queued */
 /* A successful queue takes ownership; release runs once on the wireless worker.
