@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Host ASan/UBSan test suite for M-C2 software AWDL protocol engine and ath12k live bridge patches."""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[1]
+out = root / "out/awdl-proto-test"
+out.mkdir(parents=True, exist_ok=True)
+(out / "report.json").unlink(missing_ok=True)
+
+# 1. Verify prepare.sh applies all patches (including ath12k-awdl-live-bridge.patch) cleanly.
+subprocess.run(["bash", str(root / "tools/prepare.sh")], check=True)
+
+compiler = shutil.which("clang") or "cc"
+for target in ("wmi.c", "dp_rx.c"):
+    chk = [
+        compiler, "-fsyntax-only", "-std=gnu11", "-w", "-DCONFIG_ATH12K_DEBUG",
+        "-include", "lx_pci.h",
+        "-I", str(root / "shim/include"),
+        "-I", str(root / "include"),
+        "-I", str(root / "out/pinned"),
+        "-I", str(root / "out/ath12k-src"),
+        "-I", str(root / "out/ath12k-src/wifi7"),
+        str(root / "out/ath12k-src" / target),
+    ]
+    r = subprocess.run(chk, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr)
+        raise SystemExit(f"FAIL: patched out/ath12k-src/{target} syntax check failed")
+
+# 2. Build and run strict -Wall -Wextra -Werror ASan/UBSan M-C2 protocol suite.
+exe = out / "awdl-proto-test"
+sources = [
+    root / "src/nw_p2p_awdl.c",
+    root / "src/nw_awdl_proto.c",
+    root / "tests/awdl_proto_test.c",
+]
+cmd = [
+    compiler, "-std=gnu11", "-O1", "-g",
+    "-Wall", "-Wextra", "-Werror",
+    "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+    "-I", str(root / "include"),
+    *[str(s) for s in sources],
+    "-o", str(exe),
+]
+r = subprocess.run(cmd, capture_output=True, text=True)
+(out / "build.log").write_text(r.stdout + r.stderr)
+if r.returncode != 0:
+    sys.stderr.write(r.stderr)
+    raise SystemExit(f"FAIL: awdl_proto_test build failed; see {out / 'build.log'}")
+
+run = subprocess.run(
+    [str(exe)],
+    capture_output=True,
+    text=True,
+    timeout=30,
+    env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1", "ASAN_OPTIONS": "detect_leaks=0"},
+)
+sys.stderr.write(run.stderr)
+if run.returncode != 0:
+    raise SystemExit(f"FAIL: awdl_proto_test exited with {run.returncode}")
+print(run.stdout, end="")
+
+# 3. Verify freestanding kernel-mode compilation of src/nw_awdl_proto.c.
+resource = subprocess.check_output([compiler, "-print-resource-dir"], text=True).strip() + "/include"
+fs_obj = out / "nw_awdl_proto.freestanding.o"
+fs_cmd = [
+    compiler, "-c", "-O2", "-ffreestanding", "-fno-builtin", "-fno-common",
+    "-fno-strict-aliasing", "-fwrapv", "-fno-stack-protector", "-std=gnu11",
+    "-Wall", "-Wextra", "-Werror",
+    "-nostdinc", "-isystem", str(root / "shim/libc"), "-isystem", resource,
+    "-I", str(root / "include"),
+    str(root / "src/nw_awdl_proto.c"),
+    "-o", str(fs_obj),
+]
+r = subprocess.run(fs_cmd, capture_output=True, text=True)
+if r.returncode != 0:
+    sys.stderr.write(r.stderr)
+    raise SystemExit("FAIL: freestanding compile check of src/nw_awdl_proto.c failed")
+
+(out / "report.json").write_text(json.dumps({
+    "passed": True,
+    "hardware_verified": False,
+    "sanitizers": ["address", "undefined"],
+    "freestanding_checked": True,
+    "patched_ath12k_checked": ["wmi.c", "dp_rx.c"],
+    "output": run.stdout.strip(),
+    "source_sha256": {
+        str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in [
+            root / "include/nw_awdl_proto.h",
+            root / "src/nw_awdl_proto.c",
+            root / "include/nw_awdl_bridge.h",
+            root / "src/nw_awdl_bridge.c",
+            root / "tests/awdl_proto_test.c",
+            root / "tools/patches/ath12k-awdl-live-bridge.patch",
+        ]
+    },
+}, indent=2) + "\n")

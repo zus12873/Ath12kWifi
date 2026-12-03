@@ -1,0 +1,78 @@
+--- a/wmi.c
++++ b/wmi.c
+@@ -6409,10 +6409,19 @@
+ 			    ath12k_scan_state_str(ar->scan.state),
+ 			    ar->scan.state);
+ 		break;
+-	case ATH12K_SCAN_STARTING:
++	case ATH12K_SCAN_STARTING: {
++		bool is_roc = ar->scan.is_roc;
++		u32 roc_freq = ar->scan.roc_freq;
++
+ 		complete(&ar->scan.started);
+ 		__ath12k_mac_scan_finish(ar);
+-		break;
++		if (is_roc) {
++			extern void nw_awdl_scan_event_hook(u32 freq_mhz, int is_foreign_chan,
++							    int is_completed, int is_error);
++			nw_awdl_scan_event_hook(roc_freq, 0, 1, 1);
++		}
++		break;
++	}
+ 	}
+ }
+ 
+@@ -6436,9 +6445,18 @@
+ 			    ar->scan.state);
+ 		break;
+ 	case ATH12K_SCAN_RUNNING:
+-	case ATH12K_SCAN_ABORTING:
++	case ATH12K_SCAN_ABORTING: {
++		bool is_roc = ar->scan.is_roc;
++		u32 roc_freq = ar->scan.roc_freq;
++
+ 		__ath12k_mac_scan_finish(ar);
+-		break;
++		if (is_roc) {
++			extern void nw_awdl_scan_event_hook(u32 freq_mhz, int is_foreign_chan,
++							    int is_completed, int is_error);
++			nw_awdl_scan_event_hook(roc_freq, 0, 1, 0);
++		}
++		break;
++	}
+ 	}
+ }
+ 
+@@ -6477,8 +6495,12 @@
+ 	case ATH12K_SCAN_ABORTING:
+ 		ar->scan_channel = ieee80211_get_channel(hw->wiphy, freq);
+ 
+-		if (ar->scan.is_roc && ar->scan.roc_freq == freq)
++		if (ar->scan.is_roc && ar->scan.roc_freq == freq) {
++			extern void nw_awdl_scan_event_hook(u32 freq_mhz, int is_foreign_chan,
++							    int is_completed, int is_error);
++			nw_awdl_scan_event_hook(freq, 1, 0, 0);
+ 			complete(&ar->scan.on_channel);
++		}
+ 
+ 		break;
+ 	}
+--- a/dp_rx.c
++++ b/dp_rx.c
+@@ -1391,6 +1391,16 @@
+ 	    !(is_mcbc && rx_status->flag & RX_FLAG_DECRYPTED))
+ 		rx_status->flag |= RX_FLAG_8023;
+ 
++	if (decap == DP_RX_DECAP_TYPE_NATIVE_WIFI) {
++		extern int nw_awdl_data_rx_hook(const u8 *frame, size_t len,
++						u32 freq_mhz, s8 rssi_dbm);
++		if (nw_awdl_data_rx_hook(msdu->data, msdu->len, status->freq,
++					 (s8)status->signal)) {
++			dev_kfree_skb(msdu);
++			return;
++		}
++	}
++
+ 	ieee80211_rx_napi(ath12k_pdev_dp_to_hw(dp_pdev), pubsta, msdu, napi);
+ }
+ EXPORT_SYMBOL(ath12k_dp_rx_deliver_msdu);

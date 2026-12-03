@@ -1,0 +1,820 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Live WCN7850 WMI / cfg80211 / mac80211 bridge for software AWDL (awdl0).
+ *
+ * Design invariants:
+ *   1. Default-off with zero static .bss bloat: the runtime structure (protocol
+ *      engine, management RX ring, data RX/TX rings) is dynamically allocated
+ *      with kzalloc() only when nw_wifi_awdl_configure(1, ...) runs.
+ *   2. STA-priority coexistence: STA scan/auth/assoc/roam/sleep immediately
+ *      preempt off-channel ROC via nw_mainline_p2p_coex_get() + nw_roc_engine.
+ *   3. Safe locking: ath12k WMI scan hooks and DP RX hooks never acquire
+ *      wiphy_lock or call back into mac80211 synchronously; they record lock-
+ *      protected state drained by nw_awdl_bridge_step() on the wireless worker.
+ *   4. Synchronous <50 ms sleep quiesce: nw_wifi_awdl_sleep_quiesce() drops
+ *      the enabled flag, releases BT ch6 coex immediately, and signals the
+ *      worker to abort any active ROC without blocking the caller. */
+#include "lx_pci.h"
+#include <net/cfg80211.h>
+#include "cfg80211/core.h"
+#include "cfg80211/rdev-ops.h"
+#include "nw_abi.h"
+#include "nw_mainline.h"
+#include "nw_cfg80211_control.h"
+#include "nw_p2p_awdl.h"
+#include "nw_awdl_proto.h"
+#include "nw_awdl_bridge.h"
+
+#define NW_AWDL_DATA_RING_SLOTS 16u
+#define NW_AWDL_TX_RING_SLOTS   16u
+#define NW_AWDL_MIN_ROC_DWELL   20u
+
+struct nw_awdl_eth_slot {
+  uint16_t len;
+  uint8_t frame[NW_AWDL_MAX_ETH_FRAME];
+};
+
+struct nw_awdl_runtime {
+  struct nw_awdl_proto proto;
+  struct nw_awdl_rx_ring mgmt_rx;
+
+  /* Hardware P2P_DEVICE interface & active mac80211 ROC cookie */
+  struct wireless_dev *p2p_wdev;
+  uint8_t p2p_vdev_id;
+  bool p2p_started;
+  bool hw_roc_active;
+  uint64_t hw_roc_cookie;
+  uint32_t hw_roc_freq_mhz;
+
+  /* Deferred scan event latches set from ath12k WMI interrupt/BH context */
+  bool scan_ev_foreign;
+  uint32_t scan_ev_foreign_freq;
+  bool scan_ev_complete;
+  bool scan_ev_error;
+
+  /* Cached BT 2.4 GHz ch 6 coexistence state */
+  int bt_coex_ch6;
+  bool last_is_master;
+  uint8_t last_peer_count;
+  uint32_t last_slot_freq;
+
+  /* Bounded data RX ring (populated by nw_awdl_data_rx_hook, drained on worker) */
+  uint32_t rx_head, rx_tail, rx_count;
+  struct nw_awdl_eth_slot rx_slots[NW_AWDL_DATA_RING_SLOTS];
+
+  /* Bounded data TX ring (populated by nw_wifi_awdl_tx, drained on worker) */
+  uint32_t tx_head, tx_tail, tx_count;
+  struct nw_awdl_eth_slot tx_slots[NW_AWDL_TX_RING_SLOTS];
+
+  /* Scratch buffers for worker frame synthesis (never on kernel stack) */
+  uint8_t action_scratch[NW_AWDL_MAX_FRAME_LEN];
+  uint8_t dot11_scratch[NW_AWDL_MAX_DOT11_DATA_FRAME];
+  uint8_t decap_scratch[NW_AWDL_MAX_ETH_FRAME];
+};
+
+struct nw_awdl_config_req {
+  bool enable;
+  bool dirty;
+  bool sleep_quiesced;
+  bool have_mac;
+  bool have_chanseq;
+  uint32_t oper_mode;
+  uint8_t mac[6];
+  uint16_t chanseq[NW_AWDL_CHANSEQ_LEN];
+  uint8_t chanseq_count;
+};
+
+static spinlock_t g_awdl_lock;
+static bool g_awdl_lock_init;
+static struct nw_awdl_runtime *g_awdl_rt;
+static struct nw_wifi_awdl_events g_awdl_events;
+static struct nw_awdl_config_req g_awdl_cfg;
+static int g_awdl_bt_coex_notified;
+
+static void awdl_lock_ensure(void) {
+  if (!g_awdl_lock_init) {
+    spin_lock_init(&g_awdl_lock);
+    g_awdl_lock_init = true;
+  }
+}
+
+static void awdl_notify_bt_coex(int active) {
+  void (*cb)(int) = NULL;
+  int norm = active ? 1 : 0;
+  lx_shared_spin_lock(&g_awdl_lock);
+  if (g_awdl_bt_coex_notified != norm) {
+    g_awdl_bt_coex_notified = norm;
+    cb = g_awdl_events.bt_coex_changed;
+  }
+  lx_shared_spin_unlock(&g_awdl_lock);
+  if (cb) cb(norm);
+}
+
+static void awdl_fill_status_locked(const struct nw_awdl_runtime *rt,
+                                    struct nw_wifi_awdl_status *out) {
+  memset(out, 0, sizeof(*out));
+  if (!rt) return;
+  const struct nw_awdl_proto *p = &rt->proto;
+  uint64_t now_ms = lx_now_ms();
+  out->enabled = p->enabled ? 1u : 0u;
+  out->sync_enabled = p->sync_enabled ? 1u : 0u;
+  out->is_master = nw_awdl_proto_is_master(p) ? 1u : 0u;
+  out->ch6_active = nw_awdl_proto_ch6_active(p, now_ms) ? 1u : 0u;
+  out->oper_mode = p->oper_mode;
+  out->current_freq_mhz = p->current_slot_freq_mhz;
+  memcpy(out->self_mac, p->self_mac, 6);
+  memcpy(out->master_mac, p->election.master_addr, 6);
+  memcpy(out->sync_mac, p->election.sync_addr, 6);
+  out->escalated = nw_awdl_proto_is_escalated(p, now_ms) ? 1u : 0u;
+  out->dist_to_master = p->election.dist_to_master;
+  out->self_metric = p->election.self_metric;
+  out->master_metric = p->election.master_metric;
+  out->master_counter = p->election.master_counter;
+  out->tx_psf = p->stats.tx_psf;
+  out->tx_mif = p->stats.tx_mif;
+  out->rx_psf = p->stats.rx_psf;
+  out->rx_mif = p->stats.rx_mif;
+  out->tx_data = p->stats.tx_data;
+  out->rx_data = p->stats.rx_data;
+  out->rx_dropped = p->stats.rx_data_dropped;
+  memcpy(out->chanseq, p->active_chanseq, sizeof(out->chanseq));
+
+  uint8_t n = 0;
+  for (uint32_t i = 0; i < NW_AWDL_MAX_PEERS && n < NW_WIFI_AWDL_MAX_PEERS; i++) {
+    if (!p->peers[i].in_use) continue;
+    struct nw_wifi_awdl_peer_info *dst = &out->peers[n++];
+    memcpy(dst->mac, p->peers[i].mac, 6);
+    dst->rssi_dbm = p->peers[i].rssi_dbm;
+    dst->version = p->peers[i].version;
+    dst->devclass = p->peers[i].devclass;
+    dst->aw_seq = p->peers[i].aw_seq;
+    dst->last_freq_mhz = p->peers[i].last_freq_mhz;
+    uint64_t age = now_ms >= p->peers[i].last_seen_ms ? (now_ms - p->peers[i].last_seen_ms) : 0u;
+    dst->age_ms = age > UINT32_MAX ? UINT32_MAX : (uint32_t)age;
+    dst->metric = p->peers[i].election.self_metric;
+  }
+  out->peer_count = n;
+}
+
+/* ---- Live cfg80211 / mac80211 P2P_DEVICE helpers (wireless worker only) ---- */
+
+static struct cfg80211_registered_device *awdl_primary_rdev(void) {
+  struct net_device *dev = nw_cfg80211_primary();
+  if (!dev || !dev->ieee80211_ptr || !dev->ieee80211_ptr->wiphy) return NULL;
+  return wiphy_to_rdev(dev->ieee80211_ptr->wiphy);
+}
+
+static int awdl_hw_ensure_p2p_device(struct nw_awdl_runtime *rt) {
+  if (rt->p2p_wdev && rt->p2p_started) return 0;
+  struct cfg80211_registered_device *rdev = awdl_primary_rdev();
+  if (!rdev || !rdev->ops || !rdev->ops->add_virtual_intf || !rdev->ops->start_p2p_device)
+    return -EOPNOTSUPP;
+  if (!(rdev->wiphy.interface_modes & BIT(NL80211_IFTYPE_P2P_DEVICE)))
+    return -EOPNOTSUPP;
+
+  struct nw_sta_coex_state coex;
+  nw_mainline_p2p_coex_get(&coex);
+  if (!nw_p2p_sta_coex_allows_create(&coex)) return -EBUSY;
+
+  struct nw_vdev_table *vdevs = nw_mainline_p2p_vdevs();
+  if (rt->p2p_vdev_id == NW_P2P_VDEV_INVALID && vdevs && vdevs->initialized) {
+    struct nw_vdev_wmi_create_desc cdesc;
+    uint8_t vid = NW_P2P_VDEV_INVALID;
+    int rc = nw_vdev_create_secondary(vdevs, NW_VDEV_ROLE_AWDL, rt->proto.self_mac,
+                                      &coex, &vid, &cdesc);
+    if (rc == 0) rt->p2p_vdev_id = vid;
+  }
+
+  rtnl_lock();
+  wiphy_lock(&rdev->wiphy);
+  if (!rt->p2p_wdev) {
+    struct vif_params params;
+    memset(&params, 0, sizeof(params));
+    memcpy(params.macaddr, rt->proto.self_mac, ETH_ALEN);
+    struct wireless_dev *wdev = rdev_add_virtual_intf(
+        rdev, "awdl0", 0 /* NET_NAME_UNKNOWN */, NL80211_IFTYPE_P2P_DEVICE, &params);
+    if (IS_ERR_OR_NULL(wdev)) {
+      int err = wdev ? (int)PTR_ERR(wdev) : -ENOMEM;
+      wiphy_unlock(&rdev->wiphy);
+      rtnl_unlock();
+      lx_log(4, "awdl: add P2P_DEVICE failed: %d", err);
+      return err;
+    }
+    rt->p2p_wdev = wdev;
+  }
+  if (!rt->p2p_started) {
+    int rc = rdev_start_p2p_device(rdev, rt->p2p_wdev);
+    if (rc) {
+      wiphy_unlock(&rdev->wiphy);
+      rtnl_unlock();
+      lx_log(4, "awdl: start P2P_DEVICE failed: %d", rc);
+      return rc;
+    }
+    rt->p2p_started = true;
+    lx_log(6, "awdl: P2P_DEVICE started (vdev_slot=%u)", (unsigned)rt->p2p_vdev_id);
+  }
+  wiphy_unlock(&rdev->wiphy);
+  rtnl_unlock();
+  return 0;
+}
+
+static void awdl_hw_teardown_p2p_device(struct nw_awdl_runtime *rt) {
+  struct cfg80211_registered_device *rdev = awdl_primary_rdev();
+  if (rdev && rt->p2p_wdev) {
+    rtnl_lock();
+    wiphy_lock(&rdev->wiphy);
+    if (rt->hw_roc_active && rt->hw_roc_cookie && rdev->ops->cancel_remain_on_channel) {
+      (void)rdev_cancel_remain_on_channel(rdev, rt->p2p_wdev, rt->hw_roc_cookie);
+    }
+    rt->hw_roc_active = false;
+    rt->hw_roc_cookie = 0;
+    rt->hw_roc_freq_mhz = 0;
+    if (rt->p2p_started && rdev->ops->stop_p2p_device) {
+      rdev_stop_p2p_device(rdev, rt->p2p_wdev);
+      rt->p2p_started = false;
+    }
+    if (rdev->ops->del_virtual_intf) {
+      (void)rdev_del_virtual_intf(rdev, rt->p2p_wdev);
+    }
+    rt->p2p_wdev = NULL;
+    wiphy_unlock(&rdev->wiphy);
+    rtnl_unlock();
+  }
+  struct nw_vdev_table *vdevs = nw_mainline_p2p_vdevs();
+  if (vdevs && rt->p2p_vdev_id != NW_P2P_VDEV_INVALID) {
+    struct nw_vdev_wmi_stop_desc sdesc;
+    struct nw_vdev_wmi_delete_desc ddesc;
+    if (nw_vdev_stop(vdevs, rt->p2p_vdev_id, &sdesc) == 0)
+      (void)nw_vdev_stop_complete(vdevs, rt->p2p_vdev_id);
+    (void)nw_vdev_delete(vdevs, rt->p2p_vdev_id, &ddesc);
+    rt->p2p_vdev_id = NW_P2P_VDEV_INVALID;
+  }
+}
+
+static int awdl_hw_start_roc_cb(void *ctx, const struct nw_roc_wmi_scan_desc *desc) {
+  struct nw_awdl_runtime *rt = (struct nw_awdl_runtime *)ctx;
+  if (!rt || !desc || !rt->p2p_wdev || !rt->p2p_started) return -ENODEV;
+  struct cfg80211_registered_device *rdev = awdl_primary_rdev();
+  if (!rdev || !rdev->ops || !rdev->ops->remain_on_channel) return -EOPNOTSUPP;
+
+  struct ieee80211_channel *chan = ieee80211_get_channel(&rdev->wiphy, desc->freq_mhz);
+  if (!chan || (chan->flags & IEEE80211_CHAN_DISABLED)) return -EINVAL;
+
+  u64 cookie = 0;
+  unsigned int dwell = desc->dwell_ms < NW_AWDL_MIN_ROC_DWELL ? NW_AWDL_MIN_ROC_DWELL : desc->dwell_ms;
+  rtnl_lock();
+  wiphy_lock(&rdev->wiphy);
+  int rc = rdev_remain_on_channel(rdev, rt->p2p_wdev, chan, dwell, &cookie);
+  wiphy_unlock(&rdev->wiphy);
+  rtnl_unlock();
+  if (rc) return rc;
+
+  rt->hw_roc_active = true;
+  rt->hw_roc_cookie = cookie;
+  rt->hw_roc_freq_mhz = desc->freq_mhz;
+  return 0;
+}
+
+static int awdl_hw_stop_roc_cb(void *ctx, uint8_t vdev_id, uint32_t scan_id) {
+  (void)vdev_id;
+  (void)scan_id;
+  struct nw_awdl_runtime *rt = (struct nw_awdl_runtime *)ctx;
+  if (!rt || !rt->hw_roc_active || !rt->p2p_wdev) return 0;
+  struct cfg80211_registered_device *rdev = awdl_primary_rdev();
+  if (!rdev || !rdev->ops || !rdev->ops->cancel_remain_on_channel) {
+    rt->hw_roc_active = false;
+    rt->hw_roc_cookie = 0;
+    return 0;
+  }
+  u64 cookie = rt->hw_roc_cookie;
+  rt->hw_roc_active = false;
+  rt->hw_roc_cookie = 0;
+  rt->hw_roc_freq_mhz = 0;
+  rtnl_lock();
+  wiphy_lock(&rdev->wiphy);
+  int rc = rdev_cancel_remain_on_channel(rdev, rt->p2p_wdev, cookie);
+  wiphy_unlock(&rdev->wiphy);
+  rtnl_unlock();
+  return rc;
+}
+
+static void awdl_hw_on_roc_ended(void *ctx, uint64_t cookie, uint32_t freq_mhz,
+                                 uint32_t home_freq_mhz, enum nw_roc_end_reason reason) {
+  (void)cookie;
+  (void)freq_mhz;
+  (void)home_freq_mhz;
+  (void)reason;
+  struct nw_awdl_runtime *rt = (struct nw_awdl_runtime *)ctx;
+  if (!rt) return;
+  rt->hw_roc_active = false;
+  rt->hw_roc_cookie = 0;
+  rt->hw_roc_freq_mhz = 0;
+}
+
+static int awdl_hw_tx_raw_dot11(struct nw_awdl_runtime *rt, uint32_t freq_mhz,
+                                const uint8_t *frame, size_t len, bool offchan) {
+  if (!rt || !rt->p2p_wdev || !rt->p2p_started || !frame || len < NW_IEEE80211_HDR_LEN)
+    return -EINVAL;
+  struct cfg80211_registered_device *rdev = awdl_primary_rdev();
+  if (!rdev || !rdev->ops || !rdev->ops->mgmt_tx) return -EOPNOTSUPP;
+
+  struct ieee80211_channel *chan = ieee80211_get_channel(&rdev->wiphy, freq_mhz);
+  if (!chan || (chan->flags & IEEE80211_CHAN_DISABLED)) return -EINVAL;
+
+  struct cfg80211_mgmt_tx_params params;
+  memset(&params, 0, sizeof(params));
+  params.chan = chan;
+  params.offchan = offchan;
+  params.wait = 0;
+  params.buf = frame;
+  params.len = len;
+  params.no_cck = true;
+  params.dont_wait_for_ack = true;
+  params.link_id = -1;
+
+  u64 tx_cookie = 0;
+  rtnl_lock();
+  wiphy_lock(&rdev->wiphy);
+  int rc = rdev_mgmt_tx(rdev, rt->p2p_wdev, &params, &tx_cookie);
+  wiphy_unlock(&rdev->wiphy);
+  rtnl_unlock();
+  return rc;
+}
+
+/* ---- Hooks called from patched ath12k WMI / DP RX paths ---- */
+
+void nw_awdl_scan_event_hook(uint32_t freq_mhz, int is_foreign_chan,
+                             int is_completed, int is_error) {
+  struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+  if (!rt) return;
+  lx_shared_spin_lock(&g_awdl_lock);
+  rt = g_awdl_rt;
+  if (rt) {
+    if (is_foreign_chan) {
+      rt->scan_ev_foreign = true;
+      rt->scan_ev_foreign_freq = freq_mhz;
+    }
+    if (is_completed) {
+      rt->scan_ev_complete = true;
+      if (is_error) rt->scan_ev_error = true;
+    }
+  }
+  lx_shared_spin_unlock(&g_awdl_lock);
+}
+
+int nw_awdl_data_rx_hook(const uint8_t *frame, size_t len,
+                         uint32_t freq_mhz, int8_t rssi_dbm) {
+  (void)freq_mhz;
+  (void)rssi_dbm;
+  struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+  if (!rt || !frame || len < NW_IEEE80211_HDR_LEN + NW_AWDL_LLC_LEN + NW_AWDL_DATA_SUBHDR_LEN)
+    return 0;
+
+  /* Fast-path rejection of non-AWDL frames before taking any lock:
+   * require 802.11 Data (ToDS=0, FromDS=0) addressed to AWDL BSSID 00:25:00:FF:94:73
+   * carrying either Apple AWDL LLC/SNAP or RFC 1042 LLC/SNAP. */
+  uint16_t fc = (uint16_t)frame[0] | ((uint16_t)frame[1] << 8);
+  if ((fc & NW_IEEE80211_FCTL_FTYPE_MASK) != NW_IEEE80211_FCTL_FTYPE_DATA)
+    return 0;
+  if ((fc & 0x0300u) != 0u) return 0;
+  if (memcmp(frame + 16u, nw_awdl_default_bssid, 6u) != 0) return 0;
+
+  size_t hdr_len = NW_IEEE80211_HDR_LEN;
+  if (fc & NW_IEEE80211_STYPE_QOS_DATA) hdr_len += 2u;
+  if (len < hdr_len + NW_AWDL_LLC_LEN) return 0;
+  const uint8_t *llc = frame + hdr_len;
+  if (llc[0] != 0xaau || llc[1] != 0xaau || llc[2] != 0x03u) return 0;
+  bool is_apple_awdl = (llc[3] == NW_AWDL_OUI_0 && llc[4] == NW_AWDL_OUI_1 &&
+                        llc[5] == NW_AWDL_OUI_2 && llc[6] == NW_AWDL_ACTION_TYPE &&
+                        llc[7] == 0x00u);
+  bool is_rfc1042 = (llc[3] == 0x00u && llc[4] == 0x00u && llc[5] == 0x00u);
+  if (!is_apple_awdl && !is_rfc1042) return 0;
+
+  lx_shared_spin_lock(&g_awdl_lock);
+  rt = g_awdl_rt;
+  if (!rt || !rt->proto.enabled) {
+    lx_shared_spin_unlock(&g_awdl_lock);
+    return 0;
+  }
+  size_t eth_len = 0;
+  if (nw_awdl_data_decap(frame, len, rt->decap_scratch, sizeof(rt->decap_scratch), &eth_len) != 0) {
+    rt->proto.stats.rx_data_dropped++;
+    lx_shared_spin_unlock(&g_awdl_lock);
+    return 1;
+  }
+  if (rt->rx_count >= NW_AWDL_DATA_RING_SLOTS) {
+    rt->proto.stats.rx_data_dropped++;
+    lx_shared_spin_unlock(&g_awdl_lock);
+    return 1;
+  }
+  struct nw_awdl_eth_slot *slot = &rt->rx_slots[rt->rx_tail];
+  slot->len = (uint16_t)eth_len;
+  memcpy(slot->frame, rt->decap_scratch, eth_len);
+  rt->rx_tail = (rt->rx_tail + 1u) % NW_AWDL_DATA_RING_SLOTS;
+  rt->rx_count++;
+  rt->proto.stats.rx_data++;
+  lx_shared_spin_unlock(&g_awdl_lock);
+  return 1;
+}
+
+/* ---- Bridge Lifecycle & Stepper (wireless worker) ---- */
+
+void nw_awdl_bridge_init(void) {
+  awdl_lock_ensure();
+  lx_shared_spin_lock(&g_awdl_lock);
+  memset(&g_awdl_cfg, 0, sizeof(g_awdl_cfg));
+  g_awdl_bt_coex_notified = 0;
+  WRITE_ONCE(g_awdl_rt, NULL);
+  lx_shared_spin_unlock(&g_awdl_lock);
+}
+
+static void awdl_destroy_runtime(struct nw_awdl_runtime *rt) {
+  if (!rt) return;
+  nw_awdl_rx_hook_unbind(&rt->mgmt_rx);
+  struct nw_roc_engine *roc = nw_mainline_p2p_roc();
+  if (roc) {
+    nw_roc_preempt(roc, NW_ROC_END_CANCELLED);
+    nw_roc_init(roc, NULL, NULL);
+  }
+  awdl_hw_teardown_p2p_device(rt);
+  lx_shared_spin_lock(&g_awdl_lock);
+  WRITE_ONCE(g_awdl_rt, NULL);
+  lx_shared_spin_unlock(&g_awdl_lock);
+  awdl_notify_bt_coex(0);
+  kfree(rt);
+}
+
+static void awdl_apply_config_if_needed(void) {
+  struct nw_awdl_config_req cfg;
+  lx_shared_spin_lock(&g_awdl_lock);
+  if (!g_awdl_cfg.dirty && !g_awdl_cfg.sleep_quiesced) {
+    lx_shared_spin_unlock(&g_awdl_lock);
+    return;
+  }
+  cfg = g_awdl_cfg;
+  g_awdl_cfg.dirty = false;
+  bool was_quiesced = g_awdl_cfg.sleep_quiesced;
+  if (cfg.enable) g_awdl_cfg.sleep_quiesced = false;
+  lx_shared_spin_unlock(&g_awdl_lock);
+
+  struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+  if (!cfg.enable || was_quiesced) {
+    if (rt) {
+      awdl_destroy_runtime(rt);
+      lx_log(6, "awdl: runtime stopped%s", was_quiesced ? " (sleep quiesce)" : "");
+    }
+    if (!cfg.enable) return;
+    rt = NULL;
+  }
+
+  uint64_t now_ms = lx_now_ms();
+  if (!rt) {
+    uint8_t mac[6];
+    if (cfg.have_mac && nw_p2p_mac_is_valid_unicast(cfg.mac)) {
+      memcpy(mac, cfg.mac, 6);
+    } else {
+      struct nw_wifi_status st;
+      nw_wifi_status_get(&st);
+      if (!nw_p2p_mac_is_valid_unicast(st.mac)) return;
+      if (nw_p2p_derive_mac(st.mac, 1u, mac) != 0) return;
+    }
+
+    rt = kzalloc(sizeof(*rt), GFP_KERNEL);
+    if (!rt) {
+      lx_log(3, "awdl: failed to allocate runtime");
+      return;
+    }
+    rt->p2p_vdev_id = NW_P2P_VDEV_INVALID;
+    nw_awdl_proto_init(&rt->proto, mac, now_ms);
+    char cc[3] = "XX";
+    nw_wifi_country_get(cc);
+    nw_awdl_proto_set_country(&rt->proto, cc);
+    nw_awdl_rx_ring_init(&rt->mgmt_rx, NULL, NULL);
+    nw_awdl_rx_ring_set_enabled(&rt->mgmt_rx, true);
+
+    struct nw_roc_engine *roc = nw_mainline_p2p_roc();
+    if (roc) {
+      struct nw_roc_ops ops;
+      memset(&ops, 0, sizeof(ops));
+      ops.start_hw_roc = awdl_hw_start_roc_cb;
+      ops.stop_hw_roc = awdl_hw_stop_roc_cb;
+      ops.on_ended = awdl_hw_on_roc_ended;
+      nw_roc_init(roc, &ops, rt);
+    }
+
+    lx_shared_spin_lock(&g_awdl_lock);
+    WRITE_ONCE(g_awdl_rt, rt);
+    lx_shared_spin_unlock(&g_awdl_lock);
+    nw_awdl_rx_hook_bind(&rt->mgmt_rx);
+    lx_log(6, "awdl: runtime enabled mode=%u mac=%02x:%02x:%02x:%02x:%02x:%02x",
+           cfg.oper_mode, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  }
+
+  lx_shared_spin_lock(&g_awdl_lock);
+  nw_awdl_proto_set_enabled(&rt->proto, true, cfg.oper_mode, now_ms);
+  if (cfg.have_chanseq && cfg.chanseq_count > 0) {
+    (void)nw_awdl_proto_set_chanseq_mhz(&rt->proto, cfg.chanseq, cfg.chanseq_count);
+  }
+  lx_shared_spin_unlock(&g_awdl_lock);
+
+  /* Lazily initialize P2P_DEVICE if hardware is already ready. */
+  (void)awdl_hw_ensure_p2p_device(rt);
+}
+
+void nw_awdl_bridge_step(void) {
+  awdl_apply_config_if_needed();
+  struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+  if (!rt) return;
+
+  uint64_t now_ms = lx_now_ms();
+  uint64_t now_us = lx_now_ns() / 1000ULL;
+  struct nw_roc_engine *roc = nw_mainline_p2p_roc();
+
+  /* 1. Drain latched ath12k WMI scan events into nw_roc_engine. */
+  bool ev_foreign = false, ev_complete = false, ev_error = false;
+  uint32_t ev_freq = 0;
+  lx_shared_spin_lock(&g_awdl_lock);
+  ev_foreign = rt->scan_ev_foreign;
+  ev_freq = rt->scan_ev_foreign_freq;
+  ev_complete = rt->scan_ev_complete;
+  ev_error = rt->scan_ev_error;
+  rt->scan_ev_foreign = false;
+  rt->scan_ev_complete = false;
+  rt->scan_ev_error = false;
+  lx_shared_spin_unlock(&g_awdl_lock);
+
+  if (roc) {
+    if (ev_foreign) (void)nw_roc_on_foreign_chan(roc, ev_freq, now_ms);
+    if (ev_complete) nw_roc_on_scan_complete(roc, ev_error);
+  }
+
+  /* 2. Drain captured AWDL PSF/MIF management frames into protocol engine. */
+  struct nw_awdl_rx_meta meta;
+  size_t flen = 0;
+  for (unsigned n = 0; n < 16u; n++) {
+    if (nw_awdl_rx_ring_pop(&rt->mgmt_rx, &meta, rt->action_scratch,
+                            sizeof(rt->action_scratch), &flen) != 0) {
+      break;
+    }
+    lx_shared_spin_lock(&g_awdl_lock);
+    (void)nw_awdl_proto_ingest_rx(&rt->proto, &meta, rt->action_scratch, flen, now_ms);
+    lx_shared_spin_unlock(&g_awdl_lock);
+  }
+
+  /* 3. Drain captured AWDL Data frames to host awdl0 netif callback. */
+  void (*rx_cb)(const uint8_t *, size_t) = g_awdl_events.rx;
+  for (unsigned n = 0; n < 16u; n++) {
+    size_t elen = 0;
+    lx_shared_spin_lock(&g_awdl_lock);
+    if (rt->rx_count == 0) {
+      lx_shared_spin_unlock(&g_awdl_lock);
+      break;
+    }
+    struct nw_awdl_eth_slot *slot = &rt->rx_slots[rt->rx_head];
+    elen = slot->len;
+    memcpy(rt->decap_scratch, slot->frame, elen);
+    rt->rx_head = (rt->rx_head + 1u) % NW_AWDL_DATA_RING_SLOTS;
+    rt->rx_count--;
+    lx_shared_spin_unlock(&g_awdl_lock);
+    if (rx_cb && elen >= 14u) rx_cb(rt->decap_scratch, elen);
+  }
+
+  /* 4. Expire stale peers, evaluate current AW slot, and update BT ch 6 coex. */
+  uint32_t slot_freq = 0;
+  int ch6_active = 0;
+  bool send_psf = false, send_mif = false;
+  bool notify_state = false;
+  struct nw_wifi_awdl_status snap;
+  lx_shared_spin_lock(&g_awdl_lock);
+  (void)nw_awdl_proto_expire_peers(&rt->proto, now_ms);
+  slot_freq = nw_awdl_proto_current_freq_mhz(&rt->proto, now_ms);
+  rt->proto.current_slot_freq_mhz = slot_freq;
+  ch6_active = nw_awdl_proto_ch6_active(&rt->proto, now_ms) ? 1 : 0;
+
+  if (slot_freq != 0 && rt->proto.enabled && rt->proto.sync_enabled) {
+    if (rt->proto.last_psf_ms == 0 ||
+        now_ms - rt->proto.last_psf_ms >= NW_AWDL_PSF_PERIOD_MS) {
+      send_psf = true;
+    }
+    if (nw_awdl_proto_is_master(&rt->proto) &&
+        (rt->proto.last_mif_ms == 0 ||
+         now_ms - rt->proto.last_mif_ms >= NW_AWDL_MIF_PERIOD_MS)) {
+      send_mif = true;
+    }
+  }
+  bool is_master = nw_awdl_proto_is_master(&rt->proto);
+  if (is_master != rt->last_is_master ||
+      rt->proto.peer_count != rt->last_peer_count ||
+      slot_freq != rt->last_slot_freq) {
+    rt->last_is_master = is_master;
+    rt->last_peer_count = rt->proto.peer_count;
+    rt->last_slot_freq = slot_freq;
+    if (g_awdl_events.state_changed) {
+      awdl_fill_status_locked(rt, &snap);
+      notify_state = true;
+    }
+  }
+  lx_shared_spin_unlock(&g_awdl_lock);
+
+  awdl_notify_bt_coex(ch6_active);
+  if (notify_state && g_awdl_events.state_changed) {
+    g_awdl_events.state_changed(&snap);
+  }
+
+  /* 5. Schedule hardware ROC if on an active AW slot and STA coex permits. */
+  struct nw_sta_coex_state coex;
+  nw_mainline_p2p_coex_get(&coex);
+  if (slot_freq != 0 && nw_p2p_sta_coex_allows_roc(&coex)) {
+    if (!rt->p2p_started) (void)awdl_hw_ensure_p2p_device(rt);
+
+    bool need_offchan = (!coex.connected || coex.home_freq_mhz != slot_freq);
+    bool can_tx_now = !need_offchan;
+
+    if (need_offchan && rt->p2p_started && roc && rt->p2p_vdev_id != NW_P2P_VDEV_INVALID) {
+      if (roc->state == NW_ROC_IDLE) {
+        uint64_t cookie = 0;
+        (void)nw_roc_request(roc, nw_mainline_p2p_vdevs(), &coex,
+                             rt->p2p_vdev_id, slot_freq, NW_AWDL_MIN_ROC_DWELL,
+                             now_ms, &cookie);
+      }
+      can_tx_now = nw_roc_can_tx_offchan(roc, rt->p2p_vdev_id, slot_freq);
+    }
+
+    if (can_tx_now && rt->p2p_started) {
+      /* Emit PSF / MIF Action frames as due. */
+      if (send_psf) {
+        size_t alen = 0;
+        lx_shared_spin_lock(&g_awdl_lock);
+        int brc = nw_awdl_proto_build_psf(&rt->proto, now_us, rt->action_scratch,
+                                          sizeof(rt->action_scratch), &alen);
+        lx_shared_spin_unlock(&g_awdl_lock);
+        if (brc == 0 && alen > 0) {
+          (void)awdl_hw_tx_raw_dot11(rt, slot_freq, rt->action_scratch, alen, need_offchan);
+        }
+      }
+      if (send_mif) {
+        size_t alen = 0;
+        lx_shared_spin_lock(&g_awdl_lock);
+        int brc = nw_awdl_proto_build_mif(&rt->proto, now_us, rt->action_scratch,
+                                          sizeof(rt->action_scratch), &alen);
+        lx_shared_spin_unlock(&g_awdl_lock);
+        if (brc == 0 && alen > 0) {
+          (void)awdl_hw_tx_raw_dot11(rt, slot_freq, rt->action_scratch, alen, need_offchan);
+        }
+      }
+
+      /* Drain bounded outgoing AWDL Data queue (encap -> raw 802.11 TX). */
+      for (unsigned n = 0; n < 8u; n++) {
+        size_t elen = 0, dlen = 0;
+        int erc = -ENOENT;
+        lx_shared_spin_lock(&g_awdl_lock);
+        if (rt->tx_count > 0) {
+          struct nw_awdl_eth_slot *slot = &rt->tx_slots[rt->tx_head];
+          elen = slot->len;
+          erc = nw_awdl_data_encap(&rt->proto, slot->frame, elen,
+                                   rt->dot11_scratch, sizeof(rt->dot11_scratch), &dlen);
+          rt->tx_head = (rt->tx_head + 1u) % NW_AWDL_TX_RING_SLOTS;
+          rt->tx_count--;
+        }
+        lx_shared_spin_unlock(&g_awdl_lock);
+        if (erc == -ENOENT) break;
+        if (erc == 0 && dlen > 0) {
+          (void)awdl_hw_tx_raw_dot11(rt, slot_freq, rt->dot11_scratch, dlen, need_offchan);
+        }
+      }
+    }
+  }
+}
+
+unsigned nw_awdl_bridge_next_wait_ms(unsigned maximum) {
+  struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+  if (!rt) {
+    lx_shared_spin_lock(&g_awdl_lock);
+    bool dirty = g_awdl_cfg.dirty;
+    lx_shared_spin_unlock(&g_awdl_lock);
+    return dirty ? 0u : maximum;
+  }
+  lx_shared_spin_lock(&g_awdl_lock);
+  bool immediate = g_awdl_cfg.dirty || g_awdl_cfg.sleep_quiesced ||
+                   rt->rx_count > 0 || rt->tx_count > 0 ||
+                   rt->scan_ev_foreign || rt->scan_ev_complete ||
+                   nw_awdl_rx_ring_count(&rt->mgmt_rx) > 0;
+  bool enabled = rt->proto.enabled;
+  lx_shared_spin_unlock(&g_awdl_lock);
+  if (immediate) return 0u;
+  if (!enabled) return maximum;
+  return NW_AWDL_SLOT_MS < maximum ? NW_AWDL_SLOT_MS : maximum;
+}
+
+int nw_awdl_bridge_pending(void) {
+  lx_shared_spin_lock(&g_awdl_lock);
+  bool pending = g_awdl_cfg.dirty || g_awdl_cfg.sleep_quiesced;
+  struct nw_awdl_runtime *rt = g_awdl_rt;
+  if (!pending && rt) {
+    pending = rt->rx_count > 0 || rt->scan_ev_foreign || rt->scan_ev_complete ||
+              nw_awdl_rx_ring_count(&rt->mgmt_rx) > 0;
+  }
+  lx_shared_spin_unlock(&g_awdl_lock);
+  return pending ? 1 : 0;
+}
+
+void nw_awdl_bridge_shutdown(void) {
+  struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+  lx_shared_spin_lock(&g_awdl_lock);
+  g_awdl_cfg.enable = false;
+  g_awdl_cfg.dirty = false;
+  g_awdl_cfg.sleep_quiesced = false;
+  lx_shared_spin_unlock(&g_awdl_lock);
+  if (rt) awdl_destroy_runtime(rt);
+  else awdl_notify_bt_coex(0);
+}
+
+/* ---- Public Board ABI (exported via nw_abi.h & build-ath12k-wifi.py) ---- */
+
+void nw_wifi_awdl_set_events(const struct nw_wifi_awdl_events *ev) {
+  awdl_lock_ensure();
+  lx_shared_spin_lock(&g_awdl_lock);
+  if (ev) g_awdl_events = *ev;
+  else memset(&g_awdl_events, 0, sizeof(g_awdl_events));
+  lx_shared_spin_unlock(&g_awdl_lock);
+}
+
+int nw_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac_override) {
+  awdl_lock_ensure();
+  if (mac_override && !nw_p2p_mac_is_valid_unicast(mac_override)) return -EINVAL;
+  lx_shared_spin_lock(&g_awdl_lock);
+  g_awdl_cfg.enable = enable != 0;
+  g_awdl_cfg.oper_mode = oper_mode;
+  g_awdl_cfg.dirty = true;
+  if (enable) g_awdl_cfg.sleep_quiesced = false;
+  if (mac_override) {
+    memcpy(g_awdl_cfg.mac, mac_override, 6);
+    g_awdl_cfg.have_mac = true;
+  }
+  lx_shared_spin_unlock(&g_awdl_lock);
+  if (!enable) awdl_notify_bt_coex(0);
+  return 0;
+}
+
+int nw_wifi_awdl_tx(const uint8_t *eth, size_t len) {
+  if (!eth || len < 14u || len > NW_AWDL_MAX_ETH_FRAME) return -EINVAL;
+  awdl_lock_ensure();
+  lx_shared_spin_lock(&g_awdl_lock);
+  struct nw_awdl_runtime *rt = g_awdl_rt;
+  if (!rt || !rt->proto.enabled) {
+    lx_shared_spin_unlock(&g_awdl_lock);
+    return -ENETDOWN;
+  }
+  if (rt->tx_count >= NW_AWDL_TX_RING_SLOTS) {
+    lx_shared_spin_unlock(&g_awdl_lock);
+    return -ENOBUFS;
+  }
+  (void)nw_awdl_proto_note_tx_eth(&rt->proto, eth, len, lx_now_ms());
+  struct nw_awdl_eth_slot *slot = &rt->tx_slots[rt->tx_tail];
+  slot->len = (uint16_t)len;
+  memcpy(slot->frame, eth, len);
+  rt->tx_tail = (rt->tx_tail + 1u) % NW_AWDL_TX_RING_SLOTS;
+  rt->tx_count++;
+  lx_shared_spin_unlock(&g_awdl_lock);
+  return 0;
+}
+
+void nw_wifi_awdl_status_get(struct nw_wifi_awdl_status *out) {
+  if (!out) return;
+  awdl_lock_ensure();
+  lx_shared_spin_lock(&g_awdl_lock);
+  awdl_fill_status_locked(g_awdl_rt, out);
+  lx_shared_spin_unlock(&g_awdl_lock);
+}
+
+int nw_wifi_awdl_set_chanseq(const uint16_t *freqs_mhz, size_t count) {
+  if (!freqs_mhz || count == 0 || count > NW_AWDL_CHANSEQ_LEN) return -EINVAL;
+  for (size_t i = 0; i < count; i++) {
+    if (freqs_mhz[i] != 0 && !nw_awdl_is_supported_channel(freqs_mhz[i]))
+      return -EINVAL;
+  }
+  awdl_lock_ensure();
+  lx_shared_spin_lock(&g_awdl_lock);
+  g_awdl_cfg.chanseq_count = (uint8_t)count;
+  memcpy(g_awdl_cfg.chanseq, freqs_mhz, count * sizeof(uint16_t));
+  g_awdl_cfg.have_chanseq = true;
+  if (g_awdl_rt) {
+    (void)nw_awdl_proto_set_chanseq_mhz(&g_awdl_rt->proto, freqs_mhz, count);
+  }
+  lx_shared_spin_unlock(&g_awdl_lock);
+  return 0;
+}
+
+void nw_wifi_awdl_sleep_quiesce(void) {
+  awdl_lock_ensure();
+  lx_shared_spin_lock(&g_awdl_lock);
+  g_awdl_cfg.enable = false;
+  g_awdl_cfg.dirty = true;
+  g_awdl_cfg.sleep_quiesced = true;
+  if (g_awdl_rt) {
+    g_awdl_rt->proto.enabled = false;
+    g_awdl_rt->proto.sync_enabled = false;
+    g_awdl_rt->tx_head = g_awdl_rt->tx_tail = g_awdl_rt->tx_count = 0;
+  }
+  lx_shared_spin_unlock(&g_awdl_lock);
+  awdl_notify_bt_coex(0);
+}

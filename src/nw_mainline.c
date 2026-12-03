@@ -7,6 +7,7 @@
 #include "nw_cfg80211_control.h"
 #include "nw_events.h"
 #include "nw_p2p_awdl.h"
+#include "nw_awdl_bridge.h"
 
 #define UI_BSS_MAX 128
 static spinlock_t boundary_lock;
@@ -276,6 +277,7 @@ int nw_mainline_init(void) {
   nw_roc_init(&p2p_roc, NULL, NULL);
   p2p_preempt_reason = NW_ROC_END_NONE;
   nw_awdl_rx_hook_unbind(NULL);
+  nw_awdl_bridge_init();
   INIT_WORK(&transmit_work, transmit_run);
   /* Keep the UI snapshot outside the kernel collection's fixed data gap. */
   bsses = kcalloc(UI_BSS_MAX, sizeof(*bsses), GFP_KERNEL);
@@ -471,6 +473,7 @@ void nw_mainline_run(void) {
   lx_shared_spin_unlock(&boundary_lock);
   if (roc_preempt != NW_ROC_END_NONE) nw_roc_preempt(&p2p_roc, roc_preempt);
   else if (roc_active) (void)nw_roc_tick(&p2p_roc, lx_now_ms());
+  nw_awdl_bridge_step();
   if (timed_out && nw_events.connect_done) nw_events.connect_done(NW_RES_TIMEOUT);
   bool power_pending, power_enabled; unsigned power_revision;
   lx_shared_spin_lock(&boundary_lock); power_pending = radio.pending; power_enabled = radio.enabled; power_revision = radio.revision; lx_shared_spin_unlock(&boundary_lock);
@@ -558,6 +561,7 @@ void nw_mainline_shutdown(void) {
   sync_p2p_coex_locked(); p2p_preempt_reason = NW_ROC_END_NONE;
   lx_shared_spin_unlock(&boundary_lock);
   nw_roc_preempt(&p2p_roc, NW_ROC_END_PREEMPT_SLEEP);
+  nw_awdl_bridge_shutdown();
   nw_awdl_rx_hook_unbind(NULL);
   cancel_work_sync(&transmit_work);
   while (nw_mainline_pending()) transmit();
@@ -569,7 +573,8 @@ unsigned nw_mainline_next_wait_ms(unsigned maximum) {
   if (p2p_preempt_reason != NW_ROC_END_NONE) { lx_shared_spin_unlock(&boundary_lock); return 0; }
   uint32_t wait = p2p_roc.state != NW_ROC_IDLE ? nw_roc_next_wait_ms(&p2p_roc, lx_now_ms()) : UINT32_MAX;
   lx_shared_spin_unlock(&boundary_lock);
-  return wait < maximum ? (unsigned)wait : maximum;
+  unsigned best = wait < maximum ? (unsigned)wait : maximum;
+  return nw_awdl_bridge_next_wait_ms(best);
 }
 struct nw_vdev_table *nw_mainline_p2p_vdevs(void) { return &p2p_vdevs; }
 void nw_mainline_p2p_coex_get(struct nw_sta_coex_state *out) {
@@ -577,6 +582,6 @@ void nw_mainline_p2p_coex_get(struct nw_sta_coex_state *out) {
   lx_shared_spin_lock(&boundary_lock); sync_p2p_coex_locked(); *out = p2p_coex; lx_shared_spin_unlock(&boundary_lock);
 }
 struct nw_roc_engine *nw_mainline_p2p_roc(void) { return &p2p_roc; }
-int nw_mainline_pending(void) { lx_shared_spin_lock(&boundary_lock); bool pending = tx_count != 0; lx_shared_spin_unlock(&boundary_lock); return pending; }
+int nw_mainline_pending(void) { lx_shared_spin_lock(&boundary_lock); bool pending = tx_count != 0; lx_shared_spin_unlock(&boundary_lock); return pending || nw_awdl_bridge_pending(); }
 unsigned nw_rx_backlog(void) { return 0; } /* Input is delivered at the NAPI boundary, without another RX queue. */
 unsigned nw_rx_dropped(void) { return rx_drops; }

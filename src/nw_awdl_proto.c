@@ -1,0 +1,792 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Clean-room Apple Wireless Direct Link (AWDL) software protocol engine. */
+#include "nw_awdl_proto.h"
+
+#include <string.h>
+
+static void put_le16(uint8_t *p, uint16_t v) {
+  p[0] = (uint8_t)(v & 0xffu);
+  p[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+static void put_le32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v & 0xffu);
+  p[1] = (uint8_t)((v >> 8) & 0xffu);
+  p[2] = (uint8_t)((v >> 16) & 0xffu);
+  p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void put_be16(uint8_t *p, uint16_t v) {
+  p[0] = (uint8_t)((v >> 8) & 0xffu);
+  p[1] = (uint8_t)(v & 0xffu);
+}
+
+static uint16_t get_le16(const uint8_t *p) {
+  return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t get_le32(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint16_t get_be16(const uint8_t *p) {
+  return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+uint8_t nw_awdl_freq_to_chan(uint32_t freq_mhz) {
+  if (freq_mhz >= 2412u && freq_mhz <= 2472u && ((freq_mhz - 2407u) % 5u) == 0u) {
+    return (uint8_t)((freq_mhz - 2407u) / 5u);
+  }
+  if (freq_mhz == 2484u) {
+    return 14u;
+  }
+  if (freq_mhz >= 5180u && freq_mhz <= 5885u && ((freq_mhz - 5000u) % 5u) == 0u) {
+    return (uint8_t)((freq_mhz - 5000u) / 5u);
+  }
+  return 0u;
+}
+
+uint32_t nw_awdl_chan_to_freq(uint8_t chan) {
+  if (chan >= 1u && chan <= 13u) {
+    return 2407u + (uint32_t)chan * 5u;
+  }
+  if (chan == 14u) {
+    return 2484u;
+  }
+  if (chan >= 36u && chan <= 177u) {
+    return 5000u + (uint32_t)chan * 5u;
+  }
+  return 0u;
+}
+
+uint8_t nw_awdl_freq_to_opclass(uint32_t freq_mhz) {
+  if (freq_mhz >= 2412u && freq_mhz <= 2484u) {
+    return 81u; /* IEEE 802.11 2.4 GHz 20 MHz */
+  }
+  if (freq_mhz >= 5180u && freq_mhz <= 5240u) {
+    return 115u; /* 5 GHz UNII-1 20 MHz (ch 36..48, incl. ch 44) */
+  }
+  if (freq_mhz >= 5745u && freq_mhz <= 5825u) {
+    return 125u; /* 5 GHz UNII-3 20 MHz (ch 149..165, incl. ch 149) */
+  }
+  return 0u;
+}
+
+void nw_awdl_mac_to_ipv6_ll(const uint8_t mac[6], uint8_t out_ipv6[16]) {
+  if (!mac || !out_ipv6) return;
+  memset(out_ipv6, 0, 16u);
+  out_ipv6[0] = 0xfeu;
+  out_ipv6[1] = 0x80u;
+  out_ipv6[8] = (uint8_t)(mac[0] ^ 0x02u);
+  out_ipv6[9] = mac[1];
+  out_ipv6[10] = mac[2];
+  out_ipv6[11] = 0xffu;
+  out_ipv6[12] = 0xfeu;
+  out_ipv6[13] = mac[3];
+  out_ipv6[14] = mac[4];
+  out_ipv6[15] = mac[5];
+}
+
+static void reset_default_schedules(struct nw_awdl_proto *proto) {
+  /* Lightweight 2/16 idle social schedule (slot 0 = ch 44, slot 8 = ch 149,
+   * avoiding continuous 2.4 GHz ch 6 residency unless explicitly requested or
+   * peer-driven, while keeping STA en0 unstarved). */
+  memset(proto->idle_chanseq, 0, sizeof(proto->idle_chanseq));
+  proto->idle_chanseq[0] = 44u;
+  proto->idle_chanseq[8] = 149u;
+
+  /* Active 5 GHz data escalation schedule (slots 0..3 ch 44, 8..11 ch 149,
+   * leaving 8/16 slots free for primary STA en0). */
+  memset(proto->active_chanseq, 0, sizeof(proto->active_chanseq));
+  proto->active_chanseq[0] = 44u;
+  proto->active_chanseq[1] = 44u;
+  proto->active_chanseq[2] = 44u;
+  proto->active_chanseq[3] = 44u;
+  proto->active_chanseq[8] = 149u;
+  proto->active_chanseq[9] = 149u;
+  proto->active_chanseq[10] = 149u;
+  proto->active_chanseq[11] = 149u;
+
+  proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_44_MHZ;
+}
+
+static void reset_self_election(struct nw_awdl_proto *proto) {
+  memset(&proto->election, 0, sizeof(proto->election));
+  proto->election.flags = 0u;
+  proto->election.id = 0u;
+  proto->election.dist_to_master = 0u;
+  memcpy(proto->election.master_addr, proto->self_mac, 6u);
+  memcpy(proto->election.sync_addr, proto->self_mac, 6u);
+  proto->election.master_counter = 0u;
+  proto->election.self_counter = 0u;
+  proto->election.master_metric = NW_AWDL_DEFAULT_METRIC;
+  proto->election.self_metric = NW_AWDL_DEFAULT_METRIC;
+}
+
+int nw_awdl_proto_init(struct nw_awdl_proto *proto, const uint8_t self_mac[6], uint64_t now_ms) {
+  if (!proto || !self_mac || !nw_p2p_mac_is_valid_unicast(self_mac)) {
+    return -1;
+  }
+  memset(proto, 0, sizeof(*proto));
+  memcpy(proto->self_mac, self_mac, 6u);
+  nw_awdl_mac_to_ipv6_ll(self_mac, proto->self_ipv6_ll);
+  proto->country_code[0] = 'U';
+  proto->country_code[1] = 'S';
+  memcpy(proto->hostname, "sheng-macos", 12u);
+  proto->presence_mode = 4u;
+  proto->aw_epoch_us = now_ms * 1000ULL;
+  reset_default_schedules(proto);
+  reset_self_election(proto);
+  return 0;
+}
+
+void nw_awdl_proto_set_enabled(struct nw_awdl_proto *proto, bool enabled, uint32_t oper_mode, uint64_t now_ms) {
+  if (!proto) return;
+  proto->enabled = enabled && (oper_mode != NW_AWDL_OPER_MODE_OFF);
+  proto->oper_mode = proto->enabled ? oper_mode : NW_AWDL_OPER_MODE_OFF;
+  proto->sync_enabled = proto->enabled;
+  if (!proto->enabled) {
+    proto->escalate_until_ms = 0u;
+    proto->current_slot_freq_mhz = 0u;
+    memset(proto->peers, 0, sizeof(proto->peers));
+    proto->peer_count = 0u;
+    reset_self_election(proto);
+  } else {
+    proto->aw_epoch_us = now_ms * 1000ULL;
+    proto->last_psf_ms = 0u;
+    proto->last_mif_ms = 0u;
+  }
+}
+
+void nw_awdl_proto_set_country(struct nw_awdl_proto *proto, const char cc[2]) {
+  if (!proto || !cc) return;
+  if (cc[0] >= 'A' && cc[0] <= 'Z' && cc[1] >= 'A' && cc[1] <= 'Z') {
+    proto->country_code[0] = cc[0];
+    proto->country_code[1] = cc[1];
+  }
+}
+
+int nw_awdl_proto_set_chanseq_mhz(struct nw_awdl_proto *proto, const uint16_t *freqs_mhz, size_t count) {
+  if (!proto || !freqs_mhz || count == 0u || count > NW_AWDL_CHANSEQ_LEN) {
+    return -1;
+  }
+  uint8_t next[NW_AWDL_CHANSEQ_LEN];
+  memset(next, 0, sizeof(next));
+  for (size_t i = 0; i < count; ++i) {
+    if (freqs_mhz[i] == 0u) {
+      next[i] = 0u;
+      continue;
+    }
+    if (!nw_awdl_is_supported_channel(freqs_mhz[i])) {
+      return -1;
+    }
+    next[i] = nw_awdl_freq_to_chan(freqs_mhz[i]);
+    if (freqs_mhz[i] >= 5180u) {
+      proto->preferred_5g_freq_mhz = freqs_mhz[i];
+    }
+  }
+  memcpy(proto->idle_chanseq, next, sizeof(next));
+  return 0;
+}
+
+int nw_awdl_election_compare(const struct nw_awdl_election_state *a, const struct nw_awdl_election_state *b) {
+  if (!a || !b) return 0;
+  if (a->master_metric != b->master_metric) {
+    return (a->master_metric > b->master_metric) ? 1 : -1;
+  }
+  if (a->master_counter != b->master_counter) {
+    return (a->master_counter > b->master_counter) ? 1 : -1;
+  }
+  int cmp = memcmp(a->master_addr, b->master_addr, 6u);
+  if (cmp != 0) {
+    return (cmp > 0) ? 1 : -1;
+  }
+  return 0;
+}
+
+bool nw_awdl_proto_is_master(const struct nw_awdl_proto *proto) {
+  if (!proto) return false;
+  return memcmp(proto->election.master_addr, proto->self_mac, 6u) == 0;
+}
+
+bool nw_awdl_proto_is_escalated(const struct nw_awdl_proto *proto, uint64_t now_ms) {
+  if (!proto || !proto->enabled) return false;
+  if (proto->escalate_until_ms > now_ms) return true;
+  for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
+    if (proto->peers[i].in_use && proto->peers[i].escalate_until_ms > now_ms) {
+      return true;
+    }
+  }
+  return false;
+}
+
+uint32_t nw_awdl_proto_slot_freq_mhz(const struct nw_awdl_proto *proto, uint8_t slot, uint64_t now_ms) {
+  if (!proto || !proto->enabled) return 0u;
+  uint8_t idx = (uint8_t)(slot % NW_AWDL_CHANSEQ_LEN);
+  const uint8_t *seq = nw_awdl_proto_is_escalated(proto, now_ms) ? proto->active_chanseq : proto->idle_chanseq;
+  uint8_t ch = seq[idx];
+  return ch ? nw_awdl_chan_to_freq(ch) : 0u;
+}
+
+uint32_t nw_awdl_proto_current_freq_mhz(const struct nw_awdl_proto *proto, uint64_t now_ms) {
+  if (!proto || !proto->enabled) return 0u;
+  uint64_t now_us = now_ms * 1000ULL;
+  uint64_t delta_us = (now_us >= proto->aw_epoch_us) ? (now_us - proto->aw_epoch_us) : 0ULL;
+  uint8_t slot = (uint8_t)((delta_us / 16384ULL) % NW_AWDL_CHANSEQ_LEN);
+  return nw_awdl_proto_slot_freq_mhz(proto, slot, now_ms);
+}
+
+bool nw_awdl_proto_ch6_active(const struct nw_awdl_proto *proto, uint64_t now_ms) {
+  if (!proto || !proto->enabled) return false;
+  if (proto->current_slot_freq_mhz == NW_AWDL_SOCIAL_CH_6_MHZ) return true;
+  const uint8_t *seq = nw_awdl_proto_is_escalated(proto, now_ms) ? proto->active_chanseq : proto->idle_chanseq;
+  for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+    if (seq[i] == 6u) return true;
+  }
+  return false;
+}
+
+static struct nw_awdl_peer *find_peer(struct nw_awdl_proto *proto, const uint8_t mac[6]) {
+  for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
+    if (proto->peers[i].in_use && memcmp(proto->peers[i].mac, mac, 6u) == 0) {
+      return &proto->peers[i];
+    }
+  }
+  return NULL;
+}
+
+bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, size_t len, uint64_t now_ms) {
+  if (!proto || !proto->enabled || !eth || len < 14u + 40u) {
+    return false;
+  }
+  uint16_t etype = get_be16(eth + 12u);
+  if (etype != 0x86ddu) {
+    return false;
+  }
+  const uint8_t *ip6 = eth + 14u;
+  if ((ip6[0] >> 4) != 6u) {
+    return false;
+  }
+  uint8_t next_hdr = ip6[6];
+  size_t l4_off = 14u + 40u;
+  bool escalate = false;
+
+  if (next_hdr == 6u && len >= l4_off + 20u) {
+    /* IPv6 TCP: escalate on SYN (0x02) or TLS ClientHello (0x16 0x03). */
+    const uint8_t *tcp = eth + l4_off;
+    uint8_t tcp_flags = tcp[13];
+    size_t tcp_hlen = (size_t)((tcp[12] >> 4) & 0x0fu) * 4u;
+    if ((tcp_flags & 0x02u) != 0u) {
+      escalate = true;
+    } else if (tcp_hlen >= 20u && len >= l4_off + tcp_hlen + 3u) {
+      const uint8_t *app = eth + l4_off + tcp_hlen;
+      if (app[0] == 0x16u && app[1] == 0x03u && app[2] <= 0x04u) {
+        escalate = true;
+      }
+    }
+  } else if (next_hdr == 17u && len >= l4_off + 8u + 5u) {
+    /* IPv6 UDP: escalate on QUIC v1/v2 Long Header Initial (first byte 0xC0..0xCF). */
+    const uint8_t *udp = eth + l4_off;
+    const uint8_t *quic = udp + 8u;
+    if ((quic[0] & 0xf0u) == 0xc0u) {
+      escalate = true;
+    }
+  }
+
+  if (escalate) {
+    uint64_t until = now_ms + NW_AWDL_ESCALATION_HOLD_MS;
+    if (until > proto->escalate_until_ms) {
+      proto->escalate_until_ms = until;
+    }
+    struct nw_awdl_peer *peer = find_peer(proto, eth);
+    if (peer) {
+      peer->escalate_until_ms = until;
+    }
+    proto->stats.escalations++;
+  }
+  return escalate;
+}
+
+static struct nw_awdl_peer *find_or_alloc_peer(struct nw_awdl_proto *proto, const uint8_t mac[6], uint64_t now_ms) {
+  struct nw_awdl_peer *existing = find_peer(proto, mac);
+  if (existing) return existing;
+
+  struct nw_awdl_peer *victim = NULL;
+  for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
+    if (!proto->peers[i].in_use) {
+      victim = &proto->peers[i];
+      break;
+    }
+  }
+  if (!victim) {
+    /* Evict oldest peer if full. */
+    victim = &proto->peers[0];
+    for (size_t i = 1; i < NW_AWDL_MAX_PEERS; ++i) {
+      if (proto->peers[i].last_seen_ms < victim->last_seen_ms) {
+        victim = &proto->peers[i];
+      }
+    }
+    if (proto->peer_count > 0u) proto->peer_count--;
+  }
+
+  memset(victim, 0, sizeof(*victim));
+  victim->in_use = true;
+  memcpy(victim->mac, mac, 6u);
+  nw_awdl_mac_to_ipv6_ll(mac, victim->ipv6_ll);
+  victim->last_seen_ms = now_ms;
+  proto->peer_count++;
+  proto->stats.peers_added++;
+  return victim;
+}
+
+static void parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size_t len) {
+  size_t pos = 0u;
+  while (pos + NW_AWDL_TLV_HDR_LEN <= len) {
+    uint8_t t = tlvs[pos];
+    uint16_t l = get_le16(tlvs + pos + 1u);
+    pos += NW_AWDL_TLV_HDR_LEN;
+    if (l > len - pos) break;
+    const uint8_t *v = tlvs + pos;
+
+    switch (t) {
+      case NW_AWDL_TLV_CHANSEQ: {
+        /* Header: count(1), encoding(1), duplicate(1), step(1), fill(2) + entries */
+        if (l >= 6u) {
+          uint8_t cnt = (uint8_t)(v[0] + 1u);
+          uint8_t enc = v[1];
+          if (cnt > NW_AWDL_CHANSEQ_LEN) cnt = NW_AWDL_CHANSEQ_LEN;
+          if (enc == 0u && l >= (size_t)(6u + cnt)) {
+            memset(peer->chanseq, 0, sizeof(peer->chanseq));
+            memcpy(peer->chanseq, v + 6u, cnt);
+            peer->has_chanseq = true;
+          } else if (enc == 1u && l >= (size_t)(6u + cnt * 2u)) {
+            /* Opclass encoding: {chan, opclass} pairs */
+            memset(peer->chanseq, 0, sizeof(peer->chanseq));
+            for (uint8_t i = 0; i < cnt; ++i) {
+              peer->chanseq[i] = v[6u + (size_t)i * 2u];
+            }
+            peer->has_chanseq = true;
+          }
+        }
+        break;
+      }
+      case NW_AWDL_TLV_SYNCPARAMS: {
+        if (l >= 34u) {
+          peer->aw_seq = get_le16(v + 30u);
+          if (!peer->has_election) {
+            memcpy(peer->election.master_addr, v + 22u, 6u);
+          }
+        }
+        break;
+      }
+      case NW_AWDL_TLV_ELECTION: {
+        /* Election v1 (21 bytes): flags(1), id(1), dist(2), pad(1), master(6),
+         * master_counter(4), master_metric(4), self_metric(4) -> 23 bytes total,
+         * or compact 21 bytes without pad. Accept >= 21 bytes. */
+        if (l >= 23u) {
+          peer->election.flags = v[0];
+          peer->election.id = v[1];
+          peer->election.dist_to_master = get_le16(v + 2u);
+          memcpy(peer->election.master_addr, v + 5u, 6u);
+          memcpy(peer->election.sync_addr, peer->mac, 6u);
+          peer->election.master_counter = get_le32(v + 11u);
+          peer->election.master_metric = get_le32(v + 15u);
+          peer->election.self_metric = get_le32(v + 19u);
+          peer->has_election = true;
+        }
+        break;
+      }
+      case NW_AWDL_TLV_ELECTION_V2: {
+        /* Election v2 (36 bytes): master_addr(6), sync_addr(6), master_counter(4),
+         * dist_to_master(4), master_metric(4), self_metric(4), self_counter(4), reserved(4) */
+        if (l >= 32u) {
+          memcpy(peer->election.master_addr, v + 0u, 6u);
+          memcpy(peer->election.sync_addr, v + 6u, 6u);
+          peer->election.master_counter = get_le32(v + 12u);
+          peer->election.dist_to_master = (uint16_t)get_le32(v + 16u);
+          peer->election.master_metric = get_le32(v + 20u);
+          peer->election.self_metric = get_le32(v + 24u);
+          peer->election.self_counter = get_le32(v + 28u);
+          peer->has_election = true;
+        }
+        break;
+      }
+      case NW_AWDL_TLV_VERSION: {
+        if (l >= 2u) {
+          peer->version = v[0];
+          peer->devclass = v[1];
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    pos += l;
+  }
+}
+
+void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_ms) {
+  if (!proto) return;
+  (void)now_ms;
+
+  struct nw_awdl_election_state best;
+  memset(&best, 0, sizeof(best));
+  best.dist_to_master = 0u;
+  memcpy(best.master_addr, proto->self_mac, 6u);
+  memcpy(best.sync_addr, proto->self_mac, 6u);
+  best.master_counter = proto->election.self_counter;
+  best.self_counter = proto->election.self_counter;
+  best.master_metric = proto->election.self_metric;
+  best.self_metric = proto->election.self_metric;
+
+  const struct nw_awdl_peer *best_peer = NULL;
+  for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
+    const struct nw_awdl_peer *p = &proto->peers[i];
+    if (!p->in_use || !p->has_election) continue;
+    if (p->rssi_dbm < NW_AWDL_SYNC_MIN_RSSI_DBM) continue;
+    if (!nw_p2p_mac_is_valid_unicast(p->election.master_addr)) continue;
+
+    struct nw_awdl_election_state cand = p->election;
+    cand.dist_to_master = (uint16_t)(p->election.dist_to_master + 1u);
+    memcpy(cand.sync_addr, p->mac, 6u);
+    cand.self_counter = proto->election.self_counter;
+    cand.self_metric = proto->election.self_metric;
+
+    int cmp = nw_awdl_election_compare(&cand, &best);
+    if (cmp > 0 || (cmp == 0 && cand.dist_to_master < best.dist_to_master)) {
+      best = cand;
+      best_peer = p;
+    }
+  }
+
+  bool parent_changed = memcmp(proto->election.sync_addr, best.sync_addr, 6u) != 0 ||
+                        memcmp(proto->election.master_addr, best.master_addr, 6u) != 0;
+  if (parent_changed) {
+    proto->stats.elections_changed++;
+  }
+  proto->election = best;
+
+  if (best_peer) {
+    /* Apply phase resync only on parent change or phase drift > 1536 us. */
+    uint64_t expected_epoch = (best_peer->last_rx_ts_us >= best_peer->last_target_tx_us)
+                                  ? (best_peer->last_rx_ts_us - (uint64_t)(best_peer->last_phy_tx_us - best_peer->last_target_tx_us))
+                                  : best_peer->last_rx_ts_us;
+    uint64_t cur_phase = proto->aw_epoch_us % 16384ULL;
+    uint64_t new_phase = expected_epoch % 16384ULL;
+    uint64_t diff = (cur_phase > new_phase) ? (cur_phase - new_phase) : (new_phase - cur_phase);
+    if (diff > 8192ULL) diff = 16384ULL - diff;
+
+    if (parent_changed || diff > NW_AWDL_RESYNC_HYSTERESIS_US) {
+      proto->aw_epoch_us = expected_epoch;
+      proto->stats.resync_count++;
+    } else {
+      proto->stats.resync_suppressed++;
+    }
+  }
+}
+
+int nw_awdl_proto_ingest_rx(struct nw_awdl_proto *proto, const struct nw_awdl_rx_meta *meta,
+                            const uint8_t *frame, size_t len, uint64_t now_ms) {
+  if (!proto || !proto->enabled || !meta || !frame) {
+    return -1;
+  }
+  if ((size_t)meta->tlv_offset + (size_t)meta->tlv_len > len) {
+    proto->stats.rx_malformed++;
+    return -1;
+  }
+  if (memcmp(meta->sa, proto->self_mac, 6u) == 0) {
+    return 0; /* Ignore self-echo */
+  }
+  if (meta->awdl_subtype == NW_AWDL_SUBTYPE_PSF) {
+    proto->stats.rx_psf++;
+  } else if (meta->awdl_subtype == NW_AWDL_SUBTYPE_MIF) {
+    proto->stats.rx_mif++;
+  } else {
+    proto->stats.rx_malformed++;
+    return -1;
+  }
+
+  struct nw_awdl_peer *peer = find_or_alloc_peer(proto, meta->sa, now_ms);
+  peer->rssi_dbm = meta->rssi_dbm;
+  peer->last_freq_mhz = meta->freq_mhz;
+  peer->last_seen_ms = now_ms;
+  peer->last_rx_ts_us = meta->rx_ts_us;
+  peer->last_phy_tx_us = meta->phy_tx_time_us;
+  peer->last_target_tx_us = meta->target_tx_time_us;
+  parse_peer_tlvs(peer, frame + meta->tlv_offset, meta->tlv_len);
+
+  nw_awdl_proto_recompute_election(proto, now_ms);
+  return 0;
+}
+
+uint32_t nw_awdl_proto_expire_peers(struct nw_awdl_proto *proto, uint64_t now_ms) {
+  if (!proto) return 0u;
+  uint32_t expired = 0u;
+  for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
+    if (!proto->peers[i].in_use) continue;
+    if (now_ms >= proto->peers[i].last_seen_ms &&
+        (now_ms - proto->peers[i].last_seen_ms) >= NW_AWDL_PEER_EXPIRY_MS) {
+      memset(&proto->peers[i], 0, sizeof(proto->peers[i]));
+      if (proto->peer_count > 0u) proto->peer_count--;
+      proto->stats.peers_expired++;
+      expired++;
+    }
+  }
+  if (expired > 0u) {
+    nw_awdl_proto_recompute_election(proto, now_ms);
+  }
+  return expired;
+}
+
+static int append_tlv(uint8_t *buf, size_t cap, size_t *pos, uint8_t type, const uint8_t *val, uint16_t len) {
+  if (*pos + NW_AWDL_TLV_HDR_LEN + len > cap) return -1;
+  buf[*pos] = type;
+  put_le16(buf + *pos + 1u, len);
+  if (len > 0u && val) {
+    memcpy(buf + *pos + NW_AWDL_TLV_HDR_LEN, val, len);
+  }
+  *pos += NW_AWDL_TLV_HDR_LEN + len;
+  return 0;
+}
+
+static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint64_t now_us,
+                             uint8_t *out_frame, size_t out_cap, size_t *out_len) {
+  if (!proto || !out_frame || !out_len) return -1;
+  uint64_t now_ms = now_us / 1000ULL;
+  uint8_t tlvs[512];
+  size_t tlen = 0u;
+
+  const uint8_t *seq = nw_awdl_proto_is_escalated(proto, now_ms) ? proto->active_chanseq : proto->idle_chanseq;
+  uint8_t master_ch = nw_awdl_freq_to_chan(proto->preferred_5g_freq_mhz);
+  if (master_ch == 0u) master_ch = 44u;
+
+  /* 1. Synchronization Parameters TLV (0x04, 34 bytes) */
+  uint8_t sync_v[34];
+  memset(sync_v, 0, sizeof(sync_v));
+  sync_v[0] = master_ch;                       /* next AW channel */
+  put_le16(sync_v + 1u, 0u);                   /* tx_down_counter */
+  sync_v[3] = master_ch;                       /* master channel */
+  sync_v[4] = 0u;                              /* guard time */
+  put_le16(sync_v + 5u, NW_AWDL_AW_PERIOD_TU); /* AW period */
+  put_le16(sync_v + 7u, 110u);                 /* AF period */
+  put_le16(sync_v + 9u, 0x1800u);              /* AWDL sync flags */
+  put_le16(sync_v + 11u, NW_AWDL_AW_PERIOD_TU);/* AW ext length */
+  put_le16(sync_v + 13u, NW_AWDL_AW_PERIOD_TU);/* AW common length */
+  put_le16(sync_v + 15u, NW_AWDL_AW_PERIOD_TU);/* remaining AW length */
+  sync_v[17] = 3u;                             /* min ext */
+  sync_v[18] = 3u;                             /* max ext multicast */
+  sync_v[19] = 3u;                             /* max ext unicast */
+  sync_v[20] = 3u;                             /* max ext AF */
+  memcpy(sync_v + 22u, proto->election.master_addr, 6u);
+  sync_v[28] = proto->presence_mode;
+  put_le16(sync_v + 30u, proto->aw_seq);
+  if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_SYNCPARAMS, sync_v, sizeof(sync_v)) != 0) return -1;
+
+  /* 2. Channel Sequence TLV (0x02, 6 + 32 = 38 bytes, opclass encoding=1) */
+  uint8_t cs_v[6u + NW_AWDL_CHANSEQ_LEN * 2u];
+  memset(cs_v, 0, sizeof(cs_v));
+  cs_v[0] = (uint8_t)(NW_AWDL_CHANSEQ_LEN - 1u);
+  cs_v[1] = 1u; /* opclass encoding */
+  cs_v[2] = 0u;
+  cs_v[3] = 3u; /* step count */
+  put_le16(cs_v + 4u, 0xffffu);
+  for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+    uint8_t ch = seq[i];
+    cs_v[6u + i * 2u] = ch;
+    cs_v[6u + i * 2u + 1u] = ch ? nw_awdl_freq_to_opclass(nw_awdl_chan_to_freq(ch)) : 0u;
+  }
+  if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_CHANSEQ, cs_v, sizeof(cs_v)) != 0) return -1;
+
+  /* 3. Election Parameters v1 TLV (0x05, 23 bytes) */
+  uint8_t el1[23];
+  memset(el1, 0, sizeof(el1));
+  el1[0] = proto->election.flags;
+  el1[1] = proto->election.id;
+  put_le16(el1 + 2u, proto->election.dist_to_master);
+  memcpy(el1 + 5u, proto->election.master_addr, 6u);
+  put_le32(el1 + 11u, proto->election.master_counter);
+  put_le32(el1 + 15u, proto->election.master_metric);
+  put_le32(el1 + 19u, proto->election.self_metric);
+  if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_ELECTION, el1, sizeof(el1)) != 0) return -1;
+
+  /* 4. Election Parameters v2 TLV (0x18, 36 bytes) */
+  uint8_t el2[36];
+  memset(el2, 0, sizeof(el2));
+  memcpy(el2 + 0u, proto->election.master_addr, 6u);
+  memcpy(el2 + 6u, proto->election.sync_addr, 6u);
+  put_le32(el2 + 12u, proto->election.master_counter);
+  put_le32(el2 + 16u, (uint32_t)proto->election.dist_to_master);
+  put_le32(el2 + 20u, proto->election.master_metric);
+  put_le32(el2 + 24u, proto->election.self_metric);
+  put_le32(el2 + 28u, proto->election.self_counter);
+  if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_ELECTION_V2, el2, sizeof(el2)) != 0) return -1;
+
+  /* 5. Data Path State TLV (0x0C, 12 bytes) */
+  uint8_t dp[12];
+  memset(dp, 0, sizeof(dp));
+  put_le16(dp + 0u, 0x0007u); /* country + social map + AWDL addr present */
+  dp[2] = (uint8_t)proto->country_code[0];
+  dp[3] = (uint8_t)proto->country_code[1];
+  put_le16(dp + 4u, 0x0007u); /* social ch 6/44/149 supported */
+  memcpy(dp + 6u, proto->self_mac, 6u);
+  if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_DATA_PATH_STATE, dp, sizeof(dp)) != 0) return -1;
+
+  /* 6. Service Parameters TLV (0x06, 6 bytes minimal) */
+  uint8_t sp[6] = {0, 0, 0, 0, 0, 0};
+  if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_SERVICE_PARAMS, sp, sizeof(sp)) != 0) return -1;
+
+  /* 7. ARPA TLV (0x10) on MIF frames */
+  if (subtype == NW_AWDL_SUBTYPE_MIF && proto->hostname[0] != '\0') {
+    size_t hlen = strlen(proto->hostname);
+    if (hlen > 31u) hlen = 31u;
+    uint8_t arpa[36];
+    arpa[0] = 0x03u; /* ARPA flags */
+    arpa[1] = (uint8_t)hlen;
+    memcpy(arpa + 2u, proto->hostname, hlen);
+    if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_ARPA, arpa, (uint16_t)(2u + hlen)) != 0) return -1;
+  }
+
+  /* 8. Version TLV (0x15, 2 bytes) */
+  uint8_t ver[2] = {NW_AWDL_VERSION_1_0, NW_AWDL_DEVCLASS_MACOS};
+  if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_VERSION, ver, sizeof(ver)) != 0) return -1;
+
+  struct nw_awdl_action_tx_params params;
+  memset(&params, 0, sizeof(params));
+  memset(params.da, 0xff, 6u);
+  memcpy(params.sa, proto->self_mac, 6u);
+  memcpy(params.bssid, nw_awdl_default_bssid, 6u);
+  params.seq_num = proto->action_seq++ & 0x0fffu;
+  params.version = NW_AWDL_VERSION_1_0;
+  params.subtype = subtype;
+  params.phy_tx_time_us = (uint32_t)now_us;
+  params.target_tx_time_us = (uint32_t)now_us;
+  params.tlv_payload = tlvs;
+  params.tlv_len = tlen;
+
+  int rc = nw_awdl_build_action_frame(&params, out_frame, out_cap, out_len);
+  if (rc == 0) {
+    proto->aw_seq++;
+    if (subtype == NW_AWDL_SUBTYPE_PSF) {
+      proto->stats.tx_psf++;
+      proto->last_psf_ms = now_ms;
+    } else {
+      proto->stats.tx_mif++;
+      proto->last_mif_ms = now_ms;
+    }
+  }
+  return rc;
+}
+
+int nw_awdl_proto_build_psf(struct nw_awdl_proto *proto, uint64_t now_us,
+                            uint8_t *out_frame, size_t out_cap, size_t *out_len) {
+  return build_sync_action(proto, NW_AWDL_SUBTYPE_PSF, now_us, out_frame, out_cap, out_len);
+}
+
+int nw_awdl_proto_build_mif(struct nw_awdl_proto *proto, uint64_t now_us,
+                            uint8_t *out_frame, size_t out_cap, size_t *out_len) {
+  return build_sync_action(proto, NW_AWDL_SUBTYPE_MIF, now_us, out_frame, out_cap, out_len);
+}
+
+int nw_awdl_data_encap(struct nw_awdl_proto *proto, const uint8_t *eth_frame, size_t eth_len,
+                       uint8_t *out_dot11, size_t out_cap, size_t *out_len) {
+  if (!proto || !eth_frame || !out_dot11 || !out_len) return -1;
+  if (eth_len < 14u || eth_len > NW_AWDL_MAX_ETH_FRAME) return -1;
+
+  size_t payload_len = eth_len - 14u;
+  size_t total = NW_IEEE80211_HDR_LEN + NW_AWDL_LLC_LEN + NW_AWDL_DATA_SUBHDR_LEN + payload_len;
+  if (total > out_cap) return -1;
+
+  uint16_t ethertype = get_be16(eth_frame + 12u);
+
+  /* 802.11 Data Header (ToDS=0, FromDS=0, IBSS/AWDL addressing) */
+  put_le16(out_dot11 + 0u, NW_IEEE80211_FC_DATA);
+  put_le16(out_dot11 + 2u, 0u);
+  memcpy(out_dot11 + 4u, eth_frame + 0u, 6u);         /* Addr1 = DA */
+  memcpy(out_dot11 + 10u, proto->self_mac, 6u);       /* Addr2 = SA (local AWDL MAC) */
+  memcpy(out_dot11 + 16u, nw_awdl_default_bssid, 6u); /* Addr3 = AWDL BSSID */
+  put_le16(out_dot11 + 22u, (uint16_t)((proto->data_seq & 0x0fffu) << 4));
+
+  /* Apple AWDL LLC/SNAP header: AA AA 03 00 17 F2 08 00 */
+  uint8_t *llc = out_dot11 + NW_IEEE80211_HDR_LEN;
+  llc[0] = 0xaau;
+  llc[1] = 0xaau;
+  llc[2] = 0x03u;
+  llc[3] = NW_AWDL_OUI_0;
+  llc[4] = NW_AWDL_OUI_1;
+  llc[5] = NW_AWDL_OUI_2;
+  llc[6] = NW_AWDL_ACTION_TYPE;
+  llc[7] = 0x00u;
+
+  /* 8-byte Apple AWDL Data Subheader: head(0x03, 0x04), seq_le16, pad(0), ethertype_be16 */
+  uint8_t *sub = llc + NW_AWDL_LLC_LEN;
+  sub[0] = 0x03u;
+  sub[1] = 0x04u;
+  put_le16(sub + 2u, proto->data_seq++);
+  sub[4] = 0x00u;
+  sub[5] = 0x00u;
+  put_be16(sub + 6u, ethertype);
+
+  if (payload_len > 0u) {
+    memcpy(sub + NW_AWDL_DATA_SUBHDR_LEN, eth_frame + 14u, payload_len);
+  }
+  *out_len = total;
+  proto->stats.tx_data++;
+  return 0;
+}
+
+int nw_awdl_data_decap(const uint8_t *dot11_frame, size_t dot11_len,
+                       uint8_t *out_eth, size_t out_cap, size_t *out_len) {
+  if (!dot11_frame || !out_eth || !out_len) return -1;
+  if (dot11_len < NW_IEEE80211_HDR_LEN + NW_AWDL_LLC_LEN) return -1;
+
+  uint16_t fc = get_le16(dot11_frame);
+  if ((fc & NW_IEEE80211_FCTL_FTYPE_MASK) != NW_IEEE80211_FCTL_FTYPE_DATA) return -1;
+  if ((fc & NW_IEEE80211_FCTL_PROTECTED) != 0u) return -1;
+  if ((fc & 0x0300u) != 0u) return -1; /* Require ToDS=0, FromDS=0 */
+
+  size_t hdr_len = NW_IEEE80211_HDR_LEN;
+  if ((fc & NW_IEEE80211_STYPE_QOS_DATA) != 0u) {
+    hdr_len += 2u;
+  }
+  if (dot11_len < hdr_len + NW_AWDL_LLC_LEN) return -1;
+
+  /* Addr3 must match fixed AWDL BSSID 00:25:00:FF:94:73 */
+  if (memcmp(dot11_frame + 16u, nw_awdl_default_bssid, 6u) != 0) return -1;
+
+  const uint8_t *llc = dot11_frame + hdr_len;
+  if (llc[0] != 0xaau || llc[1] != 0xaau || llc[2] != 0x03u) return -1;
+
+  uint16_t ethertype = 0u;
+  const uint8_t *payload = NULL;
+  size_t payload_len = 0u;
+
+  if (llc[3] == NW_AWDL_OUI_0 && llc[4] == NW_AWDL_OUI_1 && llc[5] == NW_AWDL_OUI_2 &&
+      llc[6] == NW_AWDL_ACTION_TYPE && llc[7] == 0x00u) {
+    /* Apple AWDL LLC/SNAP + 8-byte AWDL data subheader */
+    if (dot11_len < hdr_len + NW_AWDL_LLC_LEN + NW_AWDL_DATA_SUBHDR_LEN) return -1;
+    const uint8_t *sub = llc + NW_AWDL_LLC_LEN;
+    ethertype = get_be16(sub + 6u);
+    payload = sub + NW_AWDL_DATA_SUBHDR_LEN;
+    payload_len = dot11_len - (hdr_len + NW_AWDL_LLC_LEN + NW_AWDL_DATA_SUBHDR_LEN);
+  } else if (llc[3] == 0x00u && llc[4] == 0x00u && llc[5] == 0x00u) {
+    /* Standard RFC 1042 LLC/SNAP unwrap (e.g. direct IPv6 0x86DD) */
+    ethertype = get_be16(llc + 6u);
+    payload = llc + NW_AWDL_LLC_LEN;
+    payload_len = dot11_len - (hdr_len + NW_AWDL_LLC_LEN);
+  } else {
+    return -1;
+  }
+
+  if (payload_len > NW_AWDL_MAX_MTU) return -1;
+  size_t eth_total = 14u + payload_len;
+  if (eth_total > out_cap) return -1;
+
+  memcpy(out_eth + 0u, dot11_frame + 4u, 6u);  /* DA = Addr1 */
+  memcpy(out_eth + 6u, dot11_frame + 10u, 6u); /* SA = Addr2 */
+  put_be16(out_eth + 12u, ethertype);
+  if (payload_len > 0u) {
+    memcpy(out_eth + 14u, payload, payload_len);
+  }
+  *out_len = eth_total;
+  return 0;
+}

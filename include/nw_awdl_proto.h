@@ -1,0 +1,191 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Clean-room Apple Wireless Direct Link (AWDL) software protocol core:
+ *   - Master election tree with 1536 us phase resync hysteresis & -65 dBm RSSI gate
+ *   - 16-slot Availability Window (AW) scheduler with per-peer unicast 5 GHz escalation
+ *   - PSF / MIF TLV synthesis and strict parser (Sync, Election v1/v2, ChanSeq,
+ *     DataPathState, ServiceParams, ARPA, Version)
+ *   - Bounded 16-peer table with EUI-64 fe80:: link-local derivation & 3 s expiry
+ *   - Raw 802.11 AWDL Data frame encapsulation & RFC 1042 LLC/SNAP unwrap (<= 1500 B)
+ *
+ * Plain C types only; zero Linux headers; zero static .bss; safe in freestanding
+ * XNU kernel builds and host ASan/UBSan tests. */
+#ifndef NW_AWDL_PROTO_H
+#define NW_AWDL_PROTO_H
+
+#include "nw_p2p_awdl.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- Protocol Constants ---- */
+#define NW_AWDL_CHANSEQ_LEN              16u
+#define NW_AWDL_AW_PERIOD_TU             16u      /* 16 TU = 16.384 ms per slot */
+#define NW_AWDL_SLOT_MS                  16u
+#define NW_AWDL_PSF_PERIOD_MS            110u     /* Periodic Sync Frame cadence */
+#define NW_AWDL_MIF_PERIOD_MS            16u      /* Master Indication Frame cadence */
+#define NW_AWDL_RESYNC_HYSTERESIS_US     1536u    /* Avoid jitter-induced phase flaps */
+#define NW_AWDL_SYNC_MIN_RSSI_DBM        (-65)    /* Sync parent RSSI floor */
+#define NW_AWDL_PEER_EXPIRY_MS           3000u    /* Neighbor timeout */
+#define NW_AWDL_ESCALATION_HOLD_MS       2000u    /* Hold 5 GHz data slots after SYN/TLS/QUIC */
+#define NW_AWDL_MAX_PEERS                16u
+#define NW_AWDL_DEFAULT_METRIC           60u      /* macOS standard non-AC metric */
+#define NW_AWDL_DEVCLASS_MACOS           0x01u
+
+/* AWDL TLV types */
+#define NW_AWDL_TLV_CHANSEQ              0x02u
+#define NW_AWDL_TLV_SYNCPARAMS           0x04u
+#define NW_AWDL_TLV_ELECTION             0x05u
+#define NW_AWDL_TLV_SERVICE_PARAMS       0x06u
+#define NW_AWDL_TLV_DATA_PATH_STATE      0x0cu
+#define NW_AWDL_TLV_ARPA                 0x10u
+#define NW_AWDL_TLV_VERSION              0x15u
+#define NW_AWDL_TLV_ELECTION_V2          0x18u
+
+/* AWDL operating modes (matching Apple80211 oper_mode conventions) */
+#define NW_AWDL_OPER_MODE_OFF            0u
+#define NW_AWDL_OPER_MODE_AUTO           1u
+#define NW_AWDL_OPER_MODE_DEBUG          2u
+#define NW_AWDL_OPER_MODE_SOCIAL         3u
+
+/* AWDL Data frame encapsulation constants (802.11 Data + LLC/SNAP + AWDL data hdr) */
+#define NW_IEEE80211_FC_DATA             0x0008u
+#define NW_IEEE80211_FCTL_FTYPE_DATA     0x0008u
+#define NW_IEEE80211_STYPE_QOS_DATA      0x0080u
+#define NW_AWDL_LLC_LEN                  8u       /* AA AA 03 + OUI(3) + PID(2) */
+#define NW_AWDL_DATA_SUBHDR_LEN          8u       /* type(2) + seq(2) + pad(2) + ethertype(2) */
+#define NW_AWDL_MAX_MTU                  1500u
+#define NW_AWDL_MAX_ETH_FRAME            (14u + NW_AWDL_MAX_MTU)
+#define NW_AWDL_MAX_DOT11_DATA_FRAME     (NW_IEEE80211_HDR_LEN + 2u + NW_AWDL_LLC_LEN + NW_AWDL_DATA_SUBHDR_LEN + NW_AWDL_MAX_MTU)
+
+/* Channel encoding helpers (20 MHz opclass + IEEE channel number) */
+uint8_t nw_awdl_freq_to_chan(uint32_t freq_mhz);
+uint32_t nw_awdl_chan_to_freq(uint8_t chan);
+uint8_t nw_awdl_freq_to_opclass(uint32_t freq_mhz);
+
+/* Derive RFC 4291 EUI-64 link-local IPv6 address (fe80::...) from 6-byte MAC. */
+void nw_awdl_mac_to_ipv6_ll(const uint8_t mac[6], uint8_t out_ipv6[16]);
+
+struct nw_awdl_election_state {
+  uint8_t flags;
+  uint8_t id;
+  uint16_t dist_to_master;
+  uint8_t master_addr[6];
+  uint8_t sync_addr[6];
+  uint32_t master_counter;
+  uint32_t self_counter;
+  uint32_t master_metric;
+  uint32_t self_metric;
+};
+
+struct nw_awdl_peer {
+  bool in_use;
+  uint8_t mac[6];
+  uint8_t ipv6_ll[16];
+  int8_t rssi_dbm;
+  uint8_t version;
+  uint8_t devclass;
+  uint32_t last_freq_mhz;
+  uint64_t last_seen_ms;
+  uint64_t last_rx_ts_us;
+  uint32_t last_phy_tx_us;
+  uint32_t last_target_tx_us;
+  uint16_t aw_seq;
+  uint8_t chanseq[NW_AWDL_CHANSEQ_LEN];
+  bool has_chanseq;
+  bool has_election;
+  struct nw_awdl_election_state election;
+  uint64_t escalate_until_ms;
+};
+
+struct nw_awdl_proto_stats {
+  uint32_t tx_psf;
+  uint32_t tx_mif;
+  uint32_t rx_psf;
+  uint32_t rx_mif;
+  uint32_t rx_malformed;
+  uint32_t resync_count;
+  uint32_t resync_suppressed;
+  uint32_t elections_changed;
+  uint32_t peers_added;
+  uint32_t peers_expired;
+  uint32_t escalations;
+  uint32_t tx_data;
+  uint32_t rx_data;
+  uint32_t rx_data_dropped;
+};
+
+struct nw_awdl_proto {
+  bool enabled;
+  bool sync_enabled;
+  uint32_t oper_mode;
+  uint8_t self_mac[6];
+  uint8_t self_ipv6_ll[16];
+  char country_code[2];
+  char hostname[32];
+  uint16_t action_seq;
+  uint16_t data_seq;
+  uint16_t aw_seq;
+  uint8_t presence_mode;
+
+  /* 16-slot channel sequence (IEEE channel numbers; 0 = off/STA home). */
+  uint8_t idle_chanseq[NW_AWDL_CHANSEQ_LEN];
+  uint8_t active_chanseq[NW_AWDL_CHANSEQ_LEN];
+  uint32_t preferred_5g_freq_mhz;
+  uint32_t current_slot_freq_mhz;
+  uint64_t aw_epoch_us;
+  uint64_t last_psf_ms;
+  uint64_t last_mif_ms;
+  uint64_t escalate_until_ms;
+
+  struct nw_awdl_election_state election;
+  struct nw_awdl_peer peers[NW_AWDL_MAX_PEERS];
+  uint8_t peer_count;
+  struct nw_awdl_proto_stats stats;
+};
+
+/* ---- Lifecycle & Configuration ---- */
+int nw_awdl_proto_init(struct nw_awdl_proto *proto, const uint8_t self_mac[6], uint64_t now_ms);
+void nw_awdl_proto_set_enabled(struct nw_awdl_proto *proto, bool enabled, uint32_t oper_mode, uint64_t now_ms);
+void nw_awdl_proto_set_country(struct nw_awdl_proto *proto, const char cc[2]);
+int nw_awdl_proto_set_chanseq_mhz(struct nw_awdl_proto *proto, const uint16_t *freqs_mhz, size_t count);
+
+/* ---- Election & Schedule ---- */
+/* Returns >0 if candidate a beats b, <0 if b beats a, 0 if equal. */
+int nw_awdl_election_compare(const struct nw_awdl_election_state *a, const struct nw_awdl_election_state *b);
+bool nw_awdl_proto_is_master(const struct nw_awdl_proto *proto);
+bool nw_awdl_proto_is_escalated(const struct nw_awdl_proto *proto, uint64_t now_ms);
+uint32_t nw_awdl_proto_slot_freq_mhz(const struct nw_awdl_proto *proto, uint8_t slot, uint64_t now_ms);
+uint32_t nw_awdl_proto_current_freq_mhz(const struct nw_awdl_proto *proto, uint64_t now_ms);
+bool nw_awdl_proto_ch6_active(const struct nw_awdl_proto *proto, uint64_t now_ms);
+
+/* Inspect outgoing Ethernet/IPv6 frame; escalates to 5 GHz data slots on TCP SYN,
+ * TLS ClientHello, or QUIC Initial. Returns true if escalation triggered/refreshed. */
+bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, size_t len, uint64_t now_ms);
+
+/* ---- RX Processing, Peer Expiry, & PSF/MIF Synthesis ---- */
+int nw_awdl_proto_ingest_rx(struct nw_awdl_proto *proto, const struct nw_awdl_rx_meta *meta,
+                            const uint8_t *frame, size_t len, uint64_t now_ms);
+uint32_t nw_awdl_proto_expire_peers(struct nw_awdl_proto *proto, uint64_t now_ms);
+void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_ms);
+
+int nw_awdl_proto_build_psf(struct nw_awdl_proto *proto, uint64_t now_us,
+                            uint8_t *out_frame, size_t out_cap, size_t *out_len);
+int nw_awdl_proto_build_mif(struct nw_awdl_proto *proto, uint64_t now_us,
+                            uint8_t *out_frame, size_t out_cap, size_t *out_len);
+
+/* ---- AWDL Raw 802.11 Data Encap & RFC 1042 LLC/SNAP Unwrap ---- */
+int nw_awdl_data_encap(struct nw_awdl_proto *proto, const uint8_t *eth_frame, size_t eth_len,
+                       uint8_t *out_dot11, size_t out_cap, size_t *out_len);
+int nw_awdl_data_decap(const uint8_t *dot11_frame, size_t dot11_len,
+                       uint8_t *out_eth, size_t out_cap, size_t *out_len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NW_AWDL_PROTO_H */
