@@ -347,6 +347,55 @@ static void held_list_leaves_out_long_unheard(void) {
   assert(nw_wifi_bss_count() == UI_BSS_MAX && held(late, NULL));
   lx_shared_spin_lock(&boundary_lock); clear_connection(NW_STA_IDLE); lx_shared_spin_unlock(&boundary_lock);
 }
+static unsigned p2p_roc_stops, p2p_roc_ends;
+static enum nw_roc_end_reason p2p_last_end_reason;
+static int p2p_mock_stop_roc(void *ctx, uint8_t vdev_id, uint32_t scan_id) {
+  (void)ctx; (void)vdev_id; (void)scan_id; p2p_roc_stops++; return 0;
+}
+static void p2p_mock_on_ended(void *ctx, uint64_t cookie, uint32_t freq_mhz,
+                              uint32_t home_freq_mhz, enum nw_roc_end_reason reason) {
+  (void)ctx; (void)cookie; (void)freq_mhz; (void)home_freq_mhz;
+  p2p_roc_ends++; p2p_last_end_reason = reason;
+}
+static void p2p_mainline_coex_and_preemption(void) {
+  /* Default idle state: next_wait returns maximum untouched, primary VDEV initialized. */
+  assert(nw_mainline_next_wait_ms(1000) == 1000);
+  struct nw_vdev_table *vdevs = nw_mainline_p2p_vdevs();
+  struct nw_roc_engine *roc = nw_mainline_p2p_roc();
+  struct nw_sta_coex_state coex;
+  nw_mainline_p2p_coex_get(&coex);
+  assert(vdevs->initialized && coex.radio_enabled && !coex.sleeping && !coex.scanning);
+  const struct nw_roc_ops roc_ops = { .stop_hw_roc = p2p_mock_stop_roc, .on_ended = p2p_mock_on_ended };
+  nw_roc_init(roc, &roc_ops, NULL);
+  uint8_t awdl_vdev = NW_P2P_VDEV_INVALID;
+  struct nw_vdev_wmi_create_desc cdesc;
+  assert(!nw_vdev_create_secondary(vdevs, NW_VDEV_ROLE_AWDL, NULL, &coex, &awdl_vdev, &cdesc));
+  uint64_t cookie = 0;
+  /* Start ROC on AWDL ch 149 -> next_wait bounds to remaining dwell; STA scan preempts cleanly. */
+  assert(!nw_roc_request(roc, vdevs, &coex, awdl_vdev, NW_AWDL_SOCIAL_CH_149_MHZ, 64, ticks, &cookie));
+  assert(!nw_roc_on_foreign_chan(roc, NW_AWDL_SOCIAL_CH_149_MHZ, ticks));
+  assert(nw_mainline_next_wait_ms(1000) == 64);
+  assert(!nw_wifi_scan(NULL, 0));
+  assert(nw_mainline_next_wait_ms(1000) == 0);
+  nw_mainline_run();
+  assert(p2p_roc_stops == 1 && roc->state == NW_ROC_CANCELLING);
+  nw_roc_on_scan_complete(roc, false);
+  assert(p2p_roc_ends == 1 && p2p_last_end_reason == NW_ROC_END_PREEMPT_SCAN && roc->state == NW_ROC_IDLE);
+  /* Finish scan so coex allows ROC again, then verify power-off preempts with PREEMPT_SLEEP. */
+  event(NW_CONTROL_SCAN_DONE, 0, NULL);
+  nw_mainline_p2p_coex_get(&coex); assert(!coex.scanning);
+  assert(!nw_roc_request(roc, vdevs, &coex, awdl_vdev, NW_AWDL_SOCIAL_CH_44_MHZ, 64, ticks, &cookie));
+  assert(!nw_roc_on_foreign_chan(roc, NW_AWDL_SOCIAL_CH_44_MHZ, ticks));
+  nw_wifi_power(0); nw_mainline_run();
+  assert(p2p_roc_stops == 2 && roc->state == NW_ROC_CANCELLING);
+  nw_roc_on_scan_complete(roc, false);
+  assert(p2p_roc_ends == 2 && p2p_last_end_reason == NW_ROC_END_PREEMPT_SLEEP && roc->state == NW_ROC_IDLE);
+  /* Restore radio on and clean up secondary VDEV so teardown matches default idle state. */
+  nw_wifi_power(1); nw_mainline_run();
+  struct nw_vdev_wmi_delete_desc ddesc;
+  assert(!nw_vdev_delete_guarded(vdevs, roc, awdl_vdev, &ddesc));
+  assert(nw_mainline_next_wait_ms(1000) == 1000);
+}
 int main(void) {
   lx_plat = &platform; lx_root_init();
   fail_allocation = true; assert(nw_mainline_init() == -ENOMEM); nw_mainline_shutdown();
@@ -374,6 +423,7 @@ int main(void) {
   data_boundary(dev); power_and_scan_ordering(dev); join_channel_hint(); join_completion_and_signal(); notification_boundary(dev);
   scan_frequencies_reach_the_supplicant();
   held_age_is_taken_at_the_read(); held_list_leaves_out_long_unheard();
+  p2p_mainline_coex_and_preemption();
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
   lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }

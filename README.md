@@ -109,6 +109,7 @@ and packages it. The consuming kernel build compiles the production manifest.
 | Native cfg80211 command mapping | `python3 tools/test-cfg80211-control.py` |
 | Buffers, scheduling and locks | `python3 tools/test-buffers.py`, `python3 tools/test-runtime.py`, `python3 tools/test-locks.py` |
 | Crypto and notification encoding | `python3 tools/test-crypto.py --kernel`, `python3 tools/test-wireless-events.py` |
+| Multi-VDEV P2P/AWDL, ROC and Action-frame TX/RX | `python3 tools/test-p2p-awdl.py` |
 | Exact production objects and XNU imports | `python3 tools/check-mainline-link.py --build-report FILE --kernel FILE` |
 
 Host fixtures use ASan/UBSan with simulated radio operations. The lifecycle
@@ -124,3 +125,7 @@ Data firmware startup, throughput, jitter and heat.
 ## Regulatory and BDF integration draft
 
 The regulatory patch keeps per-radio frequency ranges. BDF downloads report their result and attempt board.bin after ELF BDF rejection; a firmware reset or lost QMI transport can still prevent fallback. Country and bounded Wi-Fi diagnostics are exported for board consumers. Run `python3 tools/test-reg-range.py` and the existing control/runtime checks. Firmware selection belongs to the board repository.
+
+## Multi-VDEV P2P / AWDL foundation
+
+`include/nw_p2p_awdl.h` and `src/nw_p2p_awdl.c` provide clean-room WCN7850 multi-VDEV lifecycle helpers (up to 4 VDEVs matching `config->num_vdevs = 4`, with distinct locally-administered MAC derivation and STA-coex gating), an off-channel Remain-On-Channel (ROC) state machine for AWDL social/data channels (6 / 44 / 149) with STA scan/roam/sleep preemption, and an Apple AWDL Vendor-Specific Action frame (`0x7F`, OUI `00:17:F2`, type `0x08`) TX builder and RX classifier/ring hook (`tools/patches/ath12k-awdl-mgmt-rx-hook.patch`). The RX hook and ROC engine are idle/disabled by default so single-STA `en0` behavior is unchanged. Run `python3 tools/test-p2p-awdl.py` and `python3 tools/test-mainline-runtime.py`.

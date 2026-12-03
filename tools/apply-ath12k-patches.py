@@ -13,7 +13,8 @@ patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
            ("ath12k-encrypted-eapol.patch", ["dp_tx.c", "dp_tx.h", "wifi7/dp_tx.c"]),
            ("ath12k-dp-bank-profile-null.patch", ["dp.c"]),
            ("ath12k-reg-ranges-per-radio.patch", ["core.h", "mac.c", "reg.c"]),
-           ("ath12k-bdf-fallback.patch", ["qmi.c"])]
+           ("ath12k-bdf-fallback.patch", ["qmi.c"]),
+           ("ath12k-awdl-mgmt-rx-hook.patch", ["wmi.c"])]
 for name, targets in patches:
     patch = root / "tools/patches" / name
     inputs = {}
