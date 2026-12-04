@@ -152,9 +152,13 @@ if "nw_awdl_is_action_frame(" not in w7_dp_rx_src:
 w7_dp_mon_src = (root / "out/ath12k-src/wifi7/dp_mon.c").read_text()
 if "nw_awdl_mon_stat_hook(" not in w7_dp_mon_src:
     raise SystemExit("FAIL: wifi7/dp_mon.c missing AWDL monitor-ring interception")
+if "ath12k_wifi7_dp_rx_mon_dest_process_awdl(" not in w7_dp_mon_src:
+    raise SystemExit("FAIL: wifi7/dp_mon.c missing dedicated zero-stall AWDL direct drain")
+if "ath12k_dp_extract_rx_desc_data(" not in w7_dp_mon_src:
+    raise SystemExit("FAIL: wifi7/dp_mon.c missing per-MPDU hal_rx_desc extraction")
 if "num_rxdma_dst_ring" not in w7_dp_mon_src:
     raise SystemExit("FAIL: wifi7/dp_mon.c missing WCN7850 rxdma_err_dst_ring clamp")
-print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c/dp_rx.c/dp_mon.c cd88o invariants check")
+print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c/dp_rx.c/dp_mon.c cd88p invariants check")
 
 (out / "report.json").write_text(json.dumps({
     "passed": True,
