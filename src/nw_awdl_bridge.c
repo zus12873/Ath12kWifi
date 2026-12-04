@@ -235,6 +235,12 @@ static int awdl_hw_ensure_p2p_device(struct nw_awdl_runtime *rt) {
       lx_log(4, "awdl: add P2P_DEVICE failed: %d", err);
       return err;
     }
+    /* P2P_DEVICE has no netdev so the netdev notifier never runs; match
+     * nl80211_new_interface() and initialize + register the wdev here so
+     * wdev->mgmt_registrations/event_list/pmsr_list and wdev_list are valid
+     * before mac80211 delivers management frames via cfg80211_rx_mgmt_ext(). */
+    cfg80211_init_wdev(wdev);
+    cfg80211_register_wdev(rdev, wdev);
     rt->p2p_wdev = wdev;
   }
   if (!rt->p2p_started) {
@@ -245,6 +251,8 @@ static int awdl_hw_ensure_p2p_device(struct nw_awdl_runtime *rt) {
       lx_log(4, "awdl: start P2P_DEVICE failed: %d", rc);
       return rc;
     }
+    rt->p2p_wdev->is_running = true;
+    rdev->opencount++;
     rt->p2p_started = true;
     lx_log(6, "awdl: P2P_DEVICE started (vdev_slot=%u)", (unsigned)rt->p2p_vdev_id);
   }
@@ -266,8 +274,8 @@ static void awdl_hw_teardown_p2p_device(struct nw_awdl_runtime *rt) {
     rt->hw_roc_active = false;
     rt->hw_roc_cookie = 0;
     rt->hw_roc_freq_mhz = 0;
-    if (rt->p2p_started && rdev->ops->stop_p2p_device) {
-      rdev_stop_p2p_device(rdev, rt->p2p_wdev);
+    if (rt->p2p_started) {
+      cfg80211_stop_p2p_device(rdev, rt->p2p_wdev);
       rt->p2p_started = false;
     }
     if (rdev->ops->del_virtual_intf) {

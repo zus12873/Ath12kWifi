@@ -83,6 +83,19 @@ if r.returncode != 0:
     sys.stderr.write(r.stderr)
     raise SystemExit("FAIL: freestanding compile check of src/nw_awdl_proto.c failed")
 
+# 4. Verify P2P_DEVICE wdev lifecycle matches nl80211_new_interface / start_p2p_device / stop_p2p_device.
+bridge_src = (root / "src/nw_awdl_bridge.c").read_text()
+for needle in (
+    "cfg80211_init_wdev(wdev);",
+    "cfg80211_register_wdev(rdev, wdev);",
+    "rt->p2p_wdev->is_running = true;",
+    "rdev->opencount++;",
+    "cfg80211_stop_p2p_device(rdev, rt->p2p_wdev);",
+):
+    if needle not in bridge_src:
+        raise SystemExit(f"FAIL: src/nw_awdl_bridge.c missing required P2P_DEVICE wdev call: {needle}")
+print("PASS: nw_awdl_bridge.c P2P_DEVICE wdev init/register/stop invariant check")
+
 (out / "report.json").write_text(json.dumps({
     "passed": True,
     "hardware_verified": False,
