@@ -142,10 +142,21 @@ struct nw_wifi_awdl_status {
   uint8_t chanseq[16];
   struct nw_wifi_awdl_peer_info peers[NW_WIFI_AWDL_MAX_PEERS];
 };
+struct nw_wifi_awdl_action_meta {
+  uint8_t src_mac[6];
+  uint8_t dst_mac[6];
+  uint8_t bssid[6];
+  int8_t rssi_dbm;
+  uint8_t subtype;
+  uint32_t freq_mhz;
+  uint64_t rx_ts_us;
+};
 struct nw_wifi_awdl_events {
   void (*rx)(const uint8_t *eth, size_t len);
   void (*state_changed)(const struct nw_wifi_awdl_status *status);
   void (*bt_coex_changed)(int ch6_active);
+  void (*action_rx)(const struct nw_wifi_awdl_action_meta *meta,
+                    const uint8_t *action_body, size_t len);
 };
 void nw_wifi_awdl_set_events(const struct nw_wifi_awdl_events *ev);
 int nw_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac_override);
@@ -153,6 +164,9 @@ int nw_wifi_awdl_tx(const uint8_t *eth, size_t len);
 void nw_wifi_awdl_status_get(struct nw_wifi_awdl_status *out);
 int nw_wifi_awdl_set_chanseq(const uint16_t *freqs_mhz, size_t count);
 void nw_wifi_awdl_sleep_quiesce(void);
+int nw_wifi_awdl_tx_action(const uint8_t *dst_mac, uint32_t freq_mhz,
+                           const uint8_t *action_body, size_t len);
+int nw_wifi_awdl_set_service_tlvs(const uint8_t *tlvs, size_t len);
 #ifdef __cplusplus
 }
 #endif

@@ -330,12 +330,210 @@ static void test_mif_and_peer_table_cap(void) {
   CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 4u, 7000u) == NW_AWDL_SOCIAL_CH_44_MHZ);
 }
 
+static bool find_tlv(const uint8_t *frame, size_t flen, uint8_t type,
+                     const uint8_t **out_val, uint16_t *out_len) {
+  if (flen < NW_AWDL_MIN_ACTION_FRAME_LEN) return false;
+  size_t pos = NW_AWDL_MIN_ACTION_FRAME_LEN;
+  while (pos + NW_AWDL_TLV_HDR_LEN <= flen) {
+    uint8_t t = frame[pos];
+    uint16_t l = (uint16_t)((uint16_t)frame[pos + 1u] | ((uint16_t)frame[pos + 2u] << 8));
+    pos += NW_AWDL_TLV_HDR_LEN;
+    if (l > flen - pos) return false;
+    if (t == type) {
+      if (out_val) *out_val = frame + pos;
+      if (out_len) *out_len = l;
+      return true;
+    }
+    pos += l;
+  }
+  return false;
+}
+
+static unsigned count_tlv(const uint8_t *frame, size_t flen, uint8_t type) {
+  if (flen < NW_AWDL_MIN_ACTION_FRAME_LEN) return 0u;
+  unsigned cnt = 0u;
+  size_t pos = NW_AWDL_MIN_ACTION_FRAME_LEN;
+  while (pos + NW_AWDL_TLV_HDR_LEN <= flen) {
+    uint8_t t = frame[pos];
+    uint16_t l = (uint16_t)((uint16_t)frame[pos + 1u] | ((uint16_t)frame[pos + 2u] << 8));
+    pos += NW_AWDL_TLV_HDR_LEN;
+    if (l > flen - pos) break;
+    if (t == type) cnt++;
+    pos += l;
+  }
+  return cnt;
+}
+
+static void test_26c5035r_tlvs_service_params_and_coexistence(void) {
+  /* Verify exact 26C5035r IO80211AWDLPeer::printTlv tag IDs. */
+  CHECK(NW_AWDL_TLV_SERVICE_REQUEST == 0x01u);
+  CHECK(NW_AWDL_TLV_SERVICE_RESPONSE == 0x02u);
+  CHECK(NW_AWDL_TLV_SYNCPARAMS == 0x04u);
+  CHECK(NW_AWDL_TLV_ELECTION == 0x05u);
+  CHECK(NW_AWDL_TLV_SERVICE_PARAMS == 0x06u);
+  CHECK(NW_AWDL_TLV_DATA_PATH_STATE == 0x0cu);
+  CHECK(NW_AWDL_TLV_ARPA == 0x10u);
+  CHECK(NW_AWDL_TLV_CHANSEQ == 0x12u);
+  CHECK(NW_AWDL_TLV_VERSION == 0x15u);
+  CHECK(NW_AWDL_TLV_ELECTION_V2 == 0x18u);
+
+  const uint8_t self_mac[6] = {0x02, 0x41, 0x42, 0x43, 0x44, 0x01};
+  const uint8_t peer_mac[6] = {0x02, 0x41, 0x42, 0x43, 0x44, 0x99};
+  struct nw_awdl_proto p;
+  CHECK(nw_awdl_proto_init(&p, self_mac, 1000u) == 0);
+  nw_awdl_proto_set_country(&p, "CN");
+  nw_awdl_proto_set_enabled(&p, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+
+  /* 1. Outbound PSF/MIF wire layout matches 26C5035r tlvCheckBounds & builders. */
+  uint8_t psf[NW_AWDL_MAX_FRAME_LEN];
+  size_t plen = 0;
+  CHECK(nw_awdl_proto_build_psf(&p, 1000000ULL, psf, sizeof(psf), &plen) == 0);
+
+  const uint8_t *v = NULL;
+  uint16_t vl = 0;
+  /* 0x04 SyncParams: 71 B value (33 B header + 38 B embedded ChanSeq, master_addr at +21). */
+  CHECK(find_tlv(psf, plen, NW_AWDL_TLV_SYNCPARAMS, &v, &vl));
+  CHECK(vl == 71u);
+  CHECK(memcmp(v + 21u, self_mac, 6u) == 0);
+  CHECK(v[27] == p.presence_mode);
+  CHECK(v[33] == 15u && v[34] == NW_AWDL_CHANSEQ_ENC_OPCLASS);
+  /* 0x12 ChanSeq: 38 B value, encoding=3 (opclass), NO 0x02 ChanSeq emitted! */
+  CHECK(find_tlv(psf, plen, NW_AWDL_TLV_CHANSEQ, &v, &vl));
+  CHECK(vl == 38u && v[0] == 15u && v[1] == NW_AWDL_CHANSEQ_ENC_OPCLASS);
+  CHECK(v[6] == 6u && v[7] == 81u);
+  CHECK(v[6 + 8 * 2] == 149u && v[6 + 8 * 2 + 1] == 125u);
+  CHECK(!find_tlv(psf, plen, NW_AWDL_TLV_SERVICE_RESPONSE, NULL, NULL));
+  /* 0x05 Election v1 (23 B) & 0x18 Election v2 (40 B). */
+  CHECK(find_tlv(psf, plen, NW_AWDL_TLV_ELECTION, &v, &vl) && vl == 23u);
+  CHECK(find_tlv(psf, plen, NW_AWDL_TLV_ELECTION_V2, &v, &vl) && vl == 40u);
+  /* 0x06 ServiceParams: 9 B value (12 B total TLV) when bitmap=0. */
+  CHECK(find_tlv(psf, plen, NW_AWDL_TLV_SERVICE_PARAMS, &v, &vl) && vl == 9u);
+
+  /* 2. Exact 26C5035r buildServiceParamTlv (0x06): 12 B empty, 15 B partial, 44 B full. */
+  uint8_t sp_buf[NW_AWDL_SERVICE_PARAMS_MAX_TLV_LEN];
+  size_t sp_len = 0;
+  CHECK(nw_awdl_build_service_params_tlv(0x1234u, 0u, NULL, sp_buf, sizeof(sp_buf), &sp_len) == 0);
+  CHECK(sp_len == 12u);
+  CHECK(sp_buf[0] == 0x06u && sp_buf[1] == 9u && sp_buf[2] == 0u);
+  CHECK(sp_buf[3] == 0u && sp_buf[4] == 0u && sp_buf[5] == 0u);
+  CHECK(sp_buf[6] == 0x34u && sp_buf[7] == 0x12u);
+  CHECK(sp_buf[8] == 0u && sp_buf[9] == 0u && sp_buf[10] == 0u && sp_buf[11] == 0u);
+
+  uint8_t vals[32];
+  for (unsigned i = 0; i < 32u; i++) vals[i] = (uint8_t)(0xa0u + i);
+  CHECK(nw_awdl_build_service_params_tlv(0x0007u, 0xffffffffu, vals, sp_buf, sizeof(sp_buf), &sp_len) == 0);
+  CHECK(sp_len == 44u); /* exact 0x2c-byte Apple max ServiceParams TLV */
+  CHECK(sp_buf[0] == 0x06u && sp_buf[1] == 41u && sp_buf[2] == 0u);
+  CHECK(sp_buf[6] == 0x07u && sp_buf[7] == 0x00u);
+  CHECK(sp_buf[8] == 0xffu && sp_buf[9] == 0xffu && sp_buf[10] == 0xffu && sp_buf[11] == 0xffu);
+  CHECK(memcmp(sp_buf + 12u, vals, 32u) == 0);
+
+  uint8_t sp_part[44];
+  CHECK(nw_awdl_build_service_params_tlv(0x0042u, 0x80000005u, vals, sp_part, sizeof(sp_part), &sp_len) == 0);
+  CHECK(sp_len == 15u && sp_part[1] == 12u);
+  CHECK(sp_part[12] == vals[0] && sp_part[13] == vals[2] && sp_part[14] == vals[31]);
+
+  /* 3. Coexistence: inbound frame with 0x01 ServiceRequest, 0x02 ServiceResponse
+   *    (carrying arbitrary DNS-SD payload), 44 B 0x06 ServiceParams, and 0x12 ChanSeq
+   *    parses 0x12 ChanSeq and 0x06 ServiceParams without 0x02 corrupting chanseq! */
+  uint8_t peer_tlvs[256];
+  size_t pt = 0;
+  /* 0x01 ServiceRequest (6 B value) */
+  peer_tlvs[pt++] = NW_AWDL_TLV_SERVICE_REQUEST;
+  peer_tlvs[pt++] = 6u; peer_tlvs[pt++] = 0u;
+  memset(peer_tlvs + pt, 0x55, 6u); pt += 6u;
+  /* 0x02 ServiceResponse (12 B value that starts with 15, 0, ... to prove it is NOT parsed as ChanSeq) */
+  peer_tlvs[pt++] = NW_AWDL_TLV_SERVICE_RESPONSE;
+  peer_tlvs[pt++] = 12u; peer_tlvs[pt++] = 0u;
+  peer_tlvs[pt++] = 15u; peer_tlvs[pt++] = 0u;
+  memset(peer_tlvs + pt, 0x0bu, 10u); pt += 10u;
+  /* 0x06 ServiceParams (44 B full Apple TLV) */
+  memcpy(peer_tlvs + pt, sp_buf, 44u); pt += 44u;
+  /* 0x12 ChanSeq (enc=3 opclass: slot 0 = ch 6, slot 4 = ch 44) */
+  peer_tlvs[pt++] = NW_AWDL_TLV_CHANSEQ;
+  peer_tlvs[pt++] = 38u; peer_tlvs[pt++] = 0u;
+  uint8_t cs[38];
+  memset(cs, 0, sizeof(cs));
+  cs[0] = 15u; cs[1] = NW_AWDL_CHANSEQ_ENC_OPCLASS; cs[3] = 3u; cs[4] = 0xffu; cs[5] = 0xffu;
+  cs[6] = 6u; cs[7] = 81u;
+  cs[6 + 4 * 2] = 44u; cs[6 + 4 * 2 + 1] = 115u;
+  memcpy(peer_tlvs + pt, cs, sizeof(cs)); pt += sizeof(cs);
+  /* Unknown future TLV (0x2f, 4 B) must be skipped cleanly */
+  peer_tlvs[pt++] = 0x2fu; peer_tlvs[pt++] = 4u; peer_tlvs[pt++] = 0u;
+  memset(peer_tlvs + pt, 0xee, 4u); pt += 4u;
+
+  struct nw_awdl_action_tx_params txp;
+  memset(&txp, 0, sizeof(txp));
+  memset(txp.da, 0xff, 6u);
+  memcpy(txp.sa, peer_mac, 6u);
+  txp.subtype = NW_AWDL_SUBTYPE_PSF;
+  txp.tlv_payload = peer_tlvs;
+  txp.tlv_len = pt;
+  uint8_t peer_frame[NW_AWDL_MAX_FRAME_LEN];
+  size_t peer_flen = 0;
+  CHECK(nw_awdl_build_action_frame(&txp, peer_frame, sizeof(peer_frame), &peer_flen) == 0);
+  struct nw_awdl_rx_meta meta;
+  CHECK(nw_awdl_classify_rx_frame(peer_frame, peer_flen, NW_AWDL_SOCIAL_CH_6_MHZ, -48, 2000000ULL, &meta) ==
+        NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&p, &meta, peer_frame, peer_flen, 2000u) == 0);
+  CHECK(p.peer_count == 1u);
+  CHECK(p.peers[0].has_chanseq);
+  CHECK(p.peers[0].chanseq[0] == 6u && p.peers[0].chanseq[4] == 44u && p.peers[0].chanseq[1] == 0u);
+  CHECK(p.peers[0].has_service_params && p.peers[0].service_sui == 0x0007u &&
+        p.peers[0].service_bitmap == 0xffffffffu);
+
+  /* Frame carrying ONLY 0x02 ServiceResponse must NEVER set has_chanseq! */
+  const uint8_t peer2_mac[6] = {0x02, 0x41, 0x42, 0x43, 0x44, 0xaa};
+  uint8_t sr_only[3 + 22];
+  sr_only[0] = NW_AWDL_TLV_SERVICE_RESPONSE;
+  sr_only[1] = 22u; sr_only[2] = 0u;
+  sr_only[3] = 15u; sr_only[4] = 0u; /* looks like simple chanseq if misparsed as 0x02 */
+  memset(sr_only + 5, 6u, 20u);
+  memcpy(txp.sa, peer2_mac, 6u);
+  txp.tlv_payload = sr_only;
+  txp.tlv_len = sizeof(sr_only);
+  CHECK(nw_awdl_build_action_frame(&txp, peer_frame, sizeof(peer_frame), &peer_flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(peer_frame, peer_flen, NW_AWDL_SOCIAL_CH_6_MHZ, -48, 2100000ULL, &meta) ==
+        NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&p, &meta, peer_frame, peer_flen, 2100u) == 0);
+  CHECK(p.peer_count == 2u && !p.peers[1].has_chanseq);
+
+  /* 4. Service TLVs append onto PSF & MIF + explicit 0x06 deduplication. */
+  CHECK(nw_awdl_proto_set_service_tlvs(&p, sr_only, sizeof(sr_only)) == 0);
+  CHECK(p.service_sui == 1u);
+  uint8_t mif[NW_AWDL_MAX_FRAME_LEN];
+  size_t mlen = 0;
+  CHECK(nw_awdl_proto_build_psf(&p, 2200000ULL, psf, sizeof(psf), &plen) == 0);
+  CHECK(nw_awdl_proto_build_mif(&p, 2200000ULL, mif, sizeof(mif), &mlen) == 0);
+  CHECK(find_tlv(psf, plen, NW_AWDL_TLV_SERVICE_RESPONSE, &v, &vl) && vl == 22u);
+  CHECK(find_tlv(mif, mlen, NW_AWDL_TLV_SERVICE_RESPONSE, &v, &vl) && vl == 22u);
+  CHECK(find_tlv(psf, plen, NW_AWDL_TLV_SERVICE_PARAMS, &v, &vl) && vl == 9u && v[3] == 1u);
+
+  /* Caller supplies explicit 44 B 0x06 ServiceParams + 0x02 ServiceResponse -> single 0x06 emitted. */
+  uint8_t combo[44 + sizeof(sr_only)];
+  memcpy(combo, sp_buf, 44u);
+  memcpy(combo + 44u, sr_only, sizeof(sr_only));
+  CHECK(nw_awdl_proto_set_service_tlvs(&p, combo, sizeof(combo)) == 0);
+  CHECK(nw_awdl_proto_build_psf(&p, 2300000ULL, psf, sizeof(psf), &plen) == 0);
+  CHECK(count_tlv(psf, plen, NW_AWDL_TLV_SERVICE_PARAMS) == 1u);
+  CHECK(find_tlv(psf, plen, NW_AWDL_TLV_SERVICE_PARAMS, &v, &vl) && vl == 41u);
+  CHECK(find_tlv(psf, plen, NW_AWDL_TLV_SERVICE_RESPONSE, &v, &vl) && vl == 22u);
+
+  /* Malformed/oversized rejected; len=0 clears cleanly. */
+  uint8_t bad_tlv[4] = {0x02u, 0x99u, 0x00u, 0x00u};
+  CHECK(nw_awdl_proto_set_service_tlvs(&p, bad_tlv, sizeof(bad_tlv)) < 0);
+  CHECK(nw_awdl_proto_set_service_tlvs(&p, NULL, 0u) == 0);
+  CHECK(nw_awdl_proto_build_psf(&p, 2400000ULL, psf, sizeof(psf), &plen) == 0);
+  CHECK(!find_tlv(psf, plen, NW_AWDL_TLV_SERVICE_RESPONSE, NULL, NULL));
+}
+
 int main(void) {
   test_channel_and_eui64_helpers();
   test_election_tie_breakers_and_rssi_gate();
   test_schedule_escalation_and_ch6_coex();
   test_data_encap_and_rfc1042_decap();
   test_mif_and_peer_table_cap();
+  test_26c5035r_tlvs_service_params_and_coexistence();
   printf("PASS: awdl_proto_test (%d checks)\n", g_checks);
   return 0;
 }

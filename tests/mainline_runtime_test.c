@@ -21,7 +21,12 @@ static unsigned preemption_depth, scan_completions, warn_count;
 static unsigned hw_roc_starts, hw_roc_cancels, hw_roc_last_duration, hw_roc_min_duration;
 static bool hw_roc_running;
 static u32 hw_roc_freq;
+static unsigned mock_roc_switch_delay_ms;
+static bool mock_roc_defer_ready;
 static unsigned tx_frames, wake_tx_calls;
+static u8 last_tx_frame[NW_AWDL_MAX_FRAME_LEN];
+static size_t last_tx_len;
+static unsigned tx_action_frames;
 static int awdl_rx_filter_state;
 static unsigned awdl_rx_filter_calls;
 static void disable_preemption(void) { preemption_depth++; }
@@ -83,7 +88,17 @@ static int add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif) {
   interfaces++; return 0;
 }
 static void remove_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif) { (void)hw; (void)vif; assert(interfaces); interfaces--; }
-static void tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control, struct sk_buff *skb) { (void)hw; (void)control; tx_frames++; ieee80211_free_txskb(hw, skb); }
+static void tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control, struct sk_buff *skb) {
+  (void)control;
+  tx_frames++;
+  if (skb && skb->len > 0 && skb->len <= sizeof(last_tx_frame)) {
+    memcpy(last_tx_frame, skb->data, skb->len);
+    last_tx_len = skb->len;
+    if (skb->len >= 24 && skb->data[0] == 0xd0 && skb->data[1] == 0x00)
+      tx_action_frames++;
+  }
+  ieee80211_free_txskb(hw, skb);
+}
 static int config(struct ieee80211_hw *hw, u32 changed) { (void)hw; (void)changed; return 0; }
 static void changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif, struct ieee80211_bss_conf *conf, u64 flags) { (void)hw; (void)vif; (void)conf; (void)flags; }
 static void filter(struct ieee80211_hw *hw, unsigned changed, unsigned *total, u64 multicast) { (void)hw; (void)changed; (void)multicast; *total = 0; }
@@ -100,8 +115,10 @@ static int mock_remain_on_channel(struct ieee80211_hw *hw, struct ieee80211_vif 
     hw_roc_min_duration = (unsigned)duration;
   hw_roc_running = true;
   hw_roc_freq = chan->center_freq;
+  if (mock_roc_switch_delay_ms) ticks += mock_roc_switch_delay_ms;
   ieee80211_ready_on_channel(hw);
-  nw_awdl_scan_event_hook(chan->center_freq, 1, 0, 0);
+  if (!mock_roc_defer_ready)
+    nw_awdl_scan_event_hook(chan->center_freq, 1, 0, 0);
   return 0;
 }
 static int mock_cancel_remain_on_channel(struct ieee80211_hw *hw, struct ieee80211_vif *vif) {
@@ -581,6 +598,214 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
   nw_awdl_bridge_register_rx_filter(NULL, NULL);
   assert(warn_count == 0);
 }
+static unsigned cd88l_state_events, cd88l_action_rx_events;
+static struct nw_wifi_awdl_action_meta cd88l_last_af_meta;
+static u8 cd88l_last_af_body[NW_AWDL_MAX_FRAME_LEN];
+static size_t cd88l_last_af_len;
+static void cd88l_on_state_changed(const struct nw_wifi_awdl_status *st) {
+  (void)st;
+  cd88l_state_events++;
+}
+static void cd88l_on_action_rx(const struct nw_wifi_awdl_action_meta *meta,
+                               const uint8_t *body, size_t len) {
+  cd88l_action_rx_events++;
+  cd88l_last_af_meta = *meta;
+  assert(len <= sizeof(cd88l_last_af_body));
+  memcpy(cd88l_last_af_body, body, len);
+  cd88l_last_af_len = len;
+}
+static bool raw_frame_has_tlv(const u8 *frame, size_t len, u8 type, u16 *out_len) {
+  if (len < NW_AWDL_MIN_ACTION_FRAME_LEN) return false;
+  size_t pos = NW_AWDL_MIN_ACTION_FRAME_LEN;
+  while (pos + 3u <= len) {
+    u8 t = frame[pos];
+    u16 l = (u16)((u16)frame[pos + 1u] | ((u16)frame[pos + 2u] << 8));
+    pos += 3u;
+    if (l > len - pos) return false;
+    if (t == type) { if (out_len) *out_len = l; return true; }
+    pos += l;
+  }
+  return false;
+}
+static void awdl_cd88l_fixes_regression(struct net_device *dev) {
+  (void)dev;
+  unsigned interfaces_before = interfaces;
+  nw_awdl_bridge_register_rx_filter(mock_awdl_rx_filter, NULL);
+  hw_roc_starts = hw_roc_cancels = hw_roc_last_duration = hw_roc_min_duration = 0;
+  hw_roc_running = false; hw_roc_freq = 0;
+  mock_roc_switch_delay_ms = 0; mock_roc_defer_ready = false;
+  tx_action_frames = 0; last_tx_len = 0;
+  cd88l_state_events = 0; cd88l_action_rx_events = 0; cd88l_last_af_len = 0;
+  warn_count = 0;
+
+  const struct nw_wifi_awdl_events ev = {
+    .state_changed = cd88l_on_state_changed,
+    .action_rx = cd88l_on_action_rx,
+  };
+  nw_wifi_awdl_set_events(&ev);
+
+  /* Bug 4C: Service TLVs configured BEFORE AWDL enable persist into initial PSF/MIF! */
+  const u8 svc_tlvs[] = {
+    0x02u, 0x09u, 0x00u, /* AWDL_SERVICE_RESPONSE_TLV (0x02, 9 B) */
+    0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u, 0x09u,
+  };
+  assert(nw_wifi_awdl_set_service_tlvs(svc_tlvs, sizeof(svc_tlvs)) == 0);
+  /* Alternating schedule [5220, 0, 5220, 0, ...] to exercise slot_freq toggles. */
+  uint16_t alt_seq[16];
+  for (unsigned i = 0; i < 16; i++) alt_seq[i] = (i & 1u) ? 0u : 5220u;
+  assert(nw_wifi_awdl_set_chanseq(alt_seq, 16) == 0);
+
+  /* Associate STA on 5180 MHz so AWDL 5220 MHz is genuinely off-channel. */
+  authorized_fixture();
+  lx_shared_spin_lock(&boundary_lock);
+  status.freq_mhz = 5180u;
+  lx_shared_spin_unlock(&boundary_lock);
+
+  /* Bug 2 (1): Even with 25 ms ROC channel-switch latency (> 36 - 20 = 16 ms),
+   * awdl_hw_on_roc_ready refreshes hw_roc_start_ms so PSF/MIF TX succeeds! */
+  mock_roc_switch_delay_ms = 25u;
+  assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, NULL) == 0);
+  nw_mainline_run();
+  mock_roc_switch_delay_ms = 0u;
+  struct nw_wifi_awdl_status st;
+  nw_wifi_awdl_status_get(&st);
+  assert(st.enabled == 1u && st.tx_psf >= 1u && st.tx_mif >= 1u);
+  /* Verify last transmitted PSF/MIF carries 0x12 ChanSeq, 0x06 ServiceParams (9 B), AND 0x02 ServiceResponse! */
+  u16 tlv_len = 0;
+  assert(raw_frame_has_tlv(last_tx_frame, last_tx_len, NW_AWDL_TLV_CHANSEQ, &tlv_len) && tlv_len == 38u);
+  assert(raw_frame_has_tlv(last_tx_frame, last_tx_len, NW_AWDL_TLV_SERVICE_PARAMS, &tlv_len) && tlv_len == 9u);
+  assert(raw_frame_has_tlv(last_tx_frame, last_tx_len, NW_AWDL_TLV_SERVICE_RESPONSE, &tlv_len) && tlv_len == 9u);
+  assert(cd88l_state_events == 1u);
+
+  /* Bug 1: Advance across 32 alternating AW slots (5220 <-> 0 = 32 slot_freq toggles):
+   * state_changed MUST NOT fire on slot_freq toggles (zero 60 Hz event storm)! */
+  for (unsigned s = 0; s < 32u; s++) {
+    ticks += 16u;
+    if (hw_roc_running && (s % 3u) == 2u) simulate_hw_roc_expire();
+    nw_mainline_run();
+  }
+  assert(cd88l_state_events == 1u);
+
+  /* Bug 4A: Action-Frame RX delivery (PSF, MIF, and auxiliary subtype 0x02) + self-echo filter. */
+  const u8 peer_mac[6] = {0x02, 0x77, 0x88, 0x99, 0xaa, 0xbb};
+  const u8 bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+  u8 body[16 + sizeof(svc_tlvs)];
+  memset(body, 0, sizeof(body));
+  body[0] = 0x7fu; body[1] = 0x00u; body[2] = 0x17u; body[3] = 0xf2u;
+  body[4] = 0x08u; body[5] = 0x10u; body[6] = NW_AWDL_SUBTYPE_PSF;
+  memcpy(body + 16u, svc_tlvs, sizeof(svc_tlvs));
+  u8 rx_dot11[NW_AWDL_MAX_FRAME_LEN];
+  size_t rx_len = 0;
+  /* Self-echoed frame must NOT fire action_rx. */
+  assert(nw_awdl_wrap_raw_action_frame(bcast, st.self_mac, NULL, 1u, body, sizeof(body),
+                                       rx_dot11, sizeof(rx_dot11), &rx_len) == 0);
+  assert(nw_awdl_mgmt_rx_hook(rx_dot11, rx_len, 5220u, -40, 100001ULL) == 1);
+  /* Peer PSF, MIF, and auxiliary subtype 0x02 must ALL fire action_rx with exact meta & body! */
+  const u8 subtypes[3] = { NW_AWDL_SUBTYPE_PSF, NW_AWDL_SUBTYPE_MIF, 0x02u };
+  for (unsigned i = 0; i < 3u; i++) {
+    body[6] = subtypes[i];
+    assert(nw_awdl_wrap_raw_action_frame(bcast, peer_mac, NULL, (uint16_t)(10u + i),
+                                         body, sizeof(body),
+                                         rx_dot11, sizeof(rx_dot11), &rx_len) == 0);
+    assert(nw_awdl_mgmt_rx_hook(rx_dot11, rx_len, 5220u, -47, 200000ULL + i) == 1);
+  }
+  nw_mainline_run();
+  assert(cd88l_action_rx_events == 3u);
+  assert(memcmp(cd88l_last_af_meta.src_mac, peer_mac, 6u) == 0);
+  assert(memcmp(cd88l_last_af_meta.dst_mac, bcast, 6u) == 0);
+  assert(memcmp(cd88l_last_af_meta.bssid, nw_awdl_default_bssid, 6u) == 0);
+  assert(cd88l_last_af_meta.rssi_dbm == -47 && cd88l_last_af_meta.subtype == 0x02u);
+  assert(cd88l_last_af_meta.freq_mhz == 5220u && cd88l_last_af_meta.rx_ts_us == 200002ULL);
+  assert(cd88l_last_af_len == sizeof(body) && memcmp(cd88l_last_af_body, body, sizeof(body)) == 0);
+  /* Peer discovery changed peer_count 0 -> 1, so state_changed fired once cleanly. */
+  assert(cd88l_state_events == 2u);
+
+  /* Switch to continuous 5220 MHz schedule so subsequent Bug 2 (async) / Bug 4B / Bug 5
+   * checks deterministically land on an active 5220 MHz slot at any tick. */
+  uint16_t all_5220[16];
+  for (unsigned i = 0; i < 16; i++) all_5220[i] = 5220u;
+  assert(nw_wifi_awdl_set_chanseq(all_5220, 16) == 0);
+
+  /* Bug 2 (2) + Bug 4B: Async delayed FOREIGN_CHAN (25 ms after ROC start) refreshes hw_roc_start_ms
+   * and transmits queued nw_wifi_awdl_tx_action frames with exact 802.11 Action header! */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  assert(p2p_roc.state == NW_ROC_IDLE);
+  ticks += 300u; /* clear any off-channel home gap */
+  mock_roc_defer_ready = true;
+  nw_mainline_run();
+  assert(p2p_roc.state == NW_ROC_STARTING);
+  ticks += 25u; /* 25 ms async channel-switch latency */
+  nw_awdl_scan_event_hook(5220u, 1, 0, 0);
+  mock_roc_defer_ready = false;
+  /* Validate nw_wifi_awdl_tx_action rejections & 8-slot cap + framing */
+  assert(nw_wifi_awdl_tx_action(peer_mac, 5220u, NULL, 16u) == -EINVAL);
+  assert(nw_wifi_awdl_tx_action(peer_mac, 9999u, body, sizeof(body)) == -EINVAL);
+  body[6] = 0x02u;
+  unsigned af_tx_before = tx_action_frames;
+  assert(nw_wifi_awdl_tx_action(peer_mac, 5220u, body, sizeof(body)) == 0);
+  nw_mainline_run();
+  assert(tx_action_frames > af_tx_before);
+  assert(last_tx_len == NW_IEEE80211_HDR_LEN + sizeof(body));
+  assert(last_tx_frame[0] == 0xd0u && last_tx_frame[1] == 0x00u);
+  assert(memcmp(last_tx_frame + 4, peer_mac, 6u) == 0);
+  assert(memcmp(last_tx_frame + 10, st.self_mac, 6u) == 0);
+  assert(memcmp(last_tx_frame + 16, nw_awdl_default_bssid, 6u) == 0);
+  assert(memcmp(last_tx_frame + 24, body, sizeof(body)) == 0);
+
+  /* Test 8-slot bounded action TX queue cap while ROC is IDLE/held */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  for (unsigned i = 0; i < 8u; i++)
+    assert(nw_wifi_awdl_tx_action(NULL, 5220u, body, sizeof(body)) == 0);
+  assert(nw_wifi_awdl_tx_action(NULL, 5220u, body, sizeof(body)) == -ENOBUFS);
+  /* Drain queued broadcast action frames */
+  ticks += 300u;
+  nw_mainline_run();
+  assert(last_tx_len == NW_IEEE80211_HDR_LEN + sizeof(body));
+  assert(memcmp(last_tx_frame + 4, bcast, 6u) == 0);
+
+  /* Bug 5: STA-throughput off-channel ROC home-channel return gap!
+   * STA is connected on 5180 MHz, AWDL runs off-channel on 5220 MHz. */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  assert(p2p_roc.state == NW_ROC_IDLE);
+  unsigned starts_after_end = hw_roc_starts;
+  /* Advance 32 ms (< 64 ms baseline gap) on an active 5220 MHz slot -> ROC deferred! */
+  ticks += 32u;
+  nw_mainline_run();
+  assert(hw_roc_starts == starts_after_end && p2p_roc.state == NW_ROC_IDLE);
+  /* Advance past 64 ms baseline gap -> ROC allowed! */
+  ticks += 32u;
+  nw_mainline_run();
+  assert(hw_roc_starts == starts_after_end + 1u && p2p_roc.state == NW_ROC_ON_CHANNEL);
+  simulate_hw_roc_expire();
+  nw_mainline_run();
+  starts_after_end = hw_roc_starts;
+
+  /* Now simulate high-rate STA streaming on en0 (>= 25 frames/250 ms -> high_throughput=true):
+   * off-channel ROC must enforce 250 ms home-channel gap while unescalated! */
+  nw_wifi_stats.frames += 40u;
+  struct nw_sta_coex_state coex_snap;
+  nw_mainline_p2p_coex_get(&coex_snap);
+  assert(coex_snap.connected && coex_snap.high_throughput && coex_snap.home_freq_mhz == 5180u);
+  ticks += 128u; /* > 64 ms baseline gap, but < 250 ms streaming gap */
+  nw_mainline_run();
+  assert(hw_roc_starts == starts_after_end && p2p_roc.state == NW_ROC_IDLE);
+  ticks += 160u; /* now >= 250 ms since last off-channel ROC end -> allowed! */
+  nw_mainline_run();
+  assert(hw_roc_starts == starts_after_end + 1u && p2p_roc.state == NW_ROC_ON_CHANNEL);
+
+  /* Clean teardown: clear service TLVs, disable AWDL, disconnect STA, clear events. */
+  assert(nw_wifi_awdl_set_service_tlvs(NULL, 0u) == 0);
+  assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
+  nw_mainline_run();
+  nw_wifi_awdl_set_events(NULL);
+  nw_wifi_disconnect();
+  nw_mainline_run();
+  nw_awdl_bridge_register_rx_filter(NULL, NULL);
+  assert(interfaces == interfaces_before && p2p_roc.state == NW_ROC_IDLE && warn_count == 0);
+}
 int main(void) {
   lx_plat = &platform; lx_root_init();
   fail_allocation = true; assert(nw_mainline_init() == -ENOMEM); nw_mainline_shutdown();
@@ -604,7 +829,10 @@ int main(void) {
   expected_hw->wiphy->iface_combinations = &iface_comb;
   expected_hw->wiphy->n_iface_combinations = 1;
   expected_hw->wiphy->max_remain_on_channel_duration = 5000;
-  static struct ieee80211_channel channels[] = {{ .band = NL80211_BAND_5GHZ, .center_freq = 5180, .hw_value = 36, .max_power = 20 }};
+  static struct ieee80211_channel channels[] = {
+    { .band = NL80211_BAND_5GHZ, .center_freq = 5180, .hw_value = 36, .max_power = 20 },
+    { .band = NL80211_BAND_5GHZ, .center_freq = 5220, .hw_value = 44, .max_power = 20 },
+  };
   static struct ieee80211_rate rates[] = {{ .bitrate = 60, .hw_value = 0 }, { .bitrate = 120, .hw_value = 1 }, { .bitrate = 240, .hw_value = 2 }};
   static struct ieee80211_supported_band band = { .band = NL80211_BAND_5GHZ, .channels = channels,
     .n_channels = ARRAY_SIZE(channels), .bitrates = rates, .n_bitrates = ARRAY_SIZE(rates) };
@@ -613,7 +841,7 @@ int main(void) {
   assert(!ieee80211_register_hw(expected_hw));
   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }
   struct net_device *dev = nw_cfg80211_primary(); assert(dev && ready_count == 1 && nw_wifi_stats.stage == 4);
-  struct nw_wifi_status state; nw_wifi_status_get(&state); assert(state.channels == 1 && !memcmp(state.mac, address, 6));
+  struct nw_wifi_status state; nw_wifi_status_get(&state); assert(state.channels == ARRAY_SIZE(channels) && !memcmp(state.mac, address, 6));
   rtnl_lock(); assert(!dev_open(dev, NULL)); rtnl_unlock();
   assert(starts == 1 && interfaces == 1);
   assert(!nw_cfg80211_set_power(0)); assert(!netif_running(dev) && !interfaces && stops == 1);
@@ -623,6 +851,7 @@ int main(void) {
   held_age_is_taken_at_the_read(); held_list_leaves_out_long_unheard();
   p2p_mainline_coex_and_preemption();
   awdl_live_bridge_bugs_bcd_regression(dev);
+  awdl_cd88l_fixes_regression(dev);
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
   lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }

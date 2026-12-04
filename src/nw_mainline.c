@@ -57,6 +57,13 @@ static struct nw_vdev_table p2p_vdevs;
 static struct nw_sta_coex_state p2p_coex;
 static struct nw_roc_engine p2p_roc;
 static enum nw_roc_end_reason p2p_preempt_reason;
+#define NW_STA_ACTIVITY_WINDOW_MS 250u
+#define NW_STA_ACTIVITY_HOLD_MS   1000u
+#define NW_STA_ACTIVITY_THRESHOLD 25u
+static u64 sta_tx_frames;
+static u64 sta_activity_window_ms;
+static u64 sta_activity_sample_frames;
+static u64 sta_high_throughput_until_ms;
 static struct work_struct transmit_work;
 static void transmit(void);
 static void transmit_run(struct work_struct *work) {
@@ -75,6 +82,22 @@ static void sync_p2p_coex_locked(void) {
       (status.state >= NW_STA_AUTH && status.state < NW_STA_UP);
   p2p_coex.connected = status.state == NW_STA_UP;
   p2p_coex.home_freq_mhz = status.state == NW_STA_UP ? status.freq_mhz : 0u;
+  if (p2p_coex.connected) {
+    u64 now_ms = lx_now_ms();
+    u64 total_frames = (u64)READ_ONCE(nw_wifi_stats.frames) + sta_tx_frames;
+    u64 delta = total_frames >= sta_activity_sample_frames ? (total_frames - sta_activity_sample_frames) : 0ULL;
+    if (delta >= NW_STA_ACTIVITY_THRESHOLD)
+      sta_high_throughput_until_ms = now_ms + NW_STA_ACTIVITY_HOLD_MS;
+    if (sta_activity_window_ms == 0 || now_ms < sta_activity_window_ms ||
+        now_ms - sta_activity_window_ms >= NW_STA_ACTIVITY_WINDOW_MS) {
+      sta_activity_window_ms = now_ms;
+      sta_activity_sample_frames = total_frames;
+    }
+    p2p_coex.high_throughput = sta_high_throughput_until_ms > now_ms;
+  } else {
+    sta_high_throughput_until_ms = 0;
+    p2p_coex.high_throughput = false;
+  }
   nw_vdev_set_primary_state(&p2p_vdevs, p2p_coex.connected, p2p_coex.home_freq_mhz);
 }
 
@@ -172,6 +195,7 @@ static void clear_connection(unsigned state) {
   status.phy_mode = NW_PHY_NONE; status.mcs = 0; status.nss = 0; status.bw_code = NW_BW_UNKNOWN;
   status.state = state; memset(status.bssid, 0, sizeof(status.bssid));
   status.ssid_len = 0; memset(status.ssid, 0, sizeof(status.ssid)); status.freq_mhz = 0; status.signal_dbm = 0;
+  sta_high_throughput_until_ms = 0;
 }
 static void promote_queued_scan_locked(void) {
   if (queued_scan.operation != NW_CONTROL_SCAN_REQUEST || ui.operation ||
@@ -294,6 +318,10 @@ int nw_mainline_init(void) {
   memset(&p2p_coex, 0, sizeof(p2p_coex)); p2p_coex.radio_enabled = true;
   nw_roc_init(&p2p_roc, NULL, NULL);
   p2p_preempt_reason = NW_ROC_END_NONE;
+  sta_tx_frames = 0;
+  sta_activity_window_ms = lx_now_ms();
+  sta_activity_sample_frames = (u64)READ_ONCE(nw_wifi_stats.frames);
+  sta_high_throughput_until_ms = 0;
   nw_awdl_rx_hook_unbind(NULL);
   nw_awdl_bridge_init();
   INIT_WORK(&transmit_work, transmit_run);
@@ -437,7 +465,7 @@ static int queue_packet(struct tx_packet *packet) {
   }
   packet->epoch = epoch;
   if (tx_tail) tx_tail->next = packet; else tx_head = packet;
-  tx_tail = packet; tx_count++; tx_bytes += length; lx_shared_spin_unlock(&boundary_lock); return 0;
+  tx_tail = packet; tx_count++; tx_bytes += length; sta_tx_frames++; lx_shared_spin_unlock(&boundary_lock); return 0;
 }
 int nw_wifi_tx(const u8 *bytes, size_t length) {
   if (!bytes || length < ETH_HLEN || length > 2000) return -EINVAL;

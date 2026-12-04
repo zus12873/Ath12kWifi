@@ -102,8 +102,9 @@ struct nw_sta_coex_state {
   bool radio_enabled;
   bool sleeping;
   bool scanning;
-  bool authenticating; /* auth / assoc / 4-way handshake in progress */
+  bool authenticating;  /* auth / assoc / 4-way handshake in progress */
   bool connected;
+  bool high_throughput; /* STA en0 actively streaming high-rate traffic */
   uint32_t home_freq_mhz;
 };
 
@@ -298,6 +299,7 @@ enum nw_mgmt_rx_class {
   NW_MGMT_RX_AWDL_PSF = 1,
   NW_MGMT_RX_AWDL_MIF = 2,
   NW_MGMT_RX_MALFORMED = 3,
+  NW_MGMT_RX_AWDL_ACTION = 4,
 };
 
 struct nw_awdl_rx_meta {
@@ -326,6 +328,7 @@ struct nw_awdl_rx_slot {
 struct nw_awdl_rx_stats {
   uint32_t rx_psf;
   uint32_t rx_mif;
+  uint32_t rx_action;
   uint32_t rx_enqueued;
   uint32_t rx_popped;
   uint32_t rx_malformed;
@@ -352,6 +355,10 @@ extern const uint8_t nw_awdl_default_bssid[6];
 int nw_awdl_validate_tlvs(const uint8_t *tlvs, size_t len, uint16_t *out_count);
 int nw_awdl_build_action_frame(const struct nw_awdl_action_tx_params *params,
                                uint8_t *out_buf, size_t out_cap, size_t *out_len);
+int nw_awdl_wrap_raw_action_frame(const uint8_t *da, const uint8_t sa[6],
+                                  const uint8_t *bssid, uint16_t seq_num,
+                                  const uint8_t *action_body, size_t body_len,
+                                  uint8_t *out_buf, size_t out_cap, size_t *out_len);
 int nw_awdl_prepare_mgmt_tx(const struct nw_vdev_table *vdevs, const struct nw_roc_engine *roc,
                             uint8_t vdev_id, uint32_t freq_mhz,
                             const struct nw_awdl_action_tx_params *params,

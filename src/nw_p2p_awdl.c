@@ -652,8 +652,47 @@ int nw_awdl_build_action_frame(const struct nw_awdl_action_tx_params *params,
   write_le32(out_buf + 32u, params->phy_tx_time_us);
   write_le32(out_buf + 36u, params->target_tx_time_us);
 
-  if (params->tlv_len > 0u)
-    memcpy(out_buf + NW_AWDL_MIN_ACTION_FRAME_LEN, params->tlv_payload, params->tlv_len);
+  if (params->tlv_len > 0u && params->tlv_payload != out_buf + NW_AWDL_MIN_ACTION_FRAME_LEN)
+    memmove(out_buf + NW_AWDL_MIN_ACTION_FRAME_LEN, params->tlv_payload, params->tlv_len);
+
+  *out_len = total;
+  return 0;
+}
+
+int nw_awdl_wrap_raw_action_frame(const uint8_t *da, const uint8_t sa[6],
+                                  const uint8_t *bssid, uint16_t seq_num,
+                                  const uint8_t *action_body, size_t body_len,
+                                  uint8_t *out_buf, size_t out_cap, size_t *out_len) {
+  static const uint8_t bcast[6] = { 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu };
+  if (!sa || !nw_p2p_mac_is_valid_unicast(sa) || !action_body || !out_buf || !out_len)
+    return -EINVAL;
+  if (body_len < NW_AWDL_VENDOR_HDR_LEN + NW_AWDL_FIXED_BODY_LEN)
+    return -EINVAL;
+  if (body_len > NW_AWDL_MAX_FRAME_LEN - NW_IEEE80211_HDR_LEN)
+    return -EMSGSIZE;
+  if (action_body[0] != NW_WLAN_CATEGORY_VENDOR_SPEC ||
+      action_body[1] != NW_AWDL_OUI_0 ||
+      action_body[2] != NW_AWDL_OUI_1 ||
+      action_body[3] != NW_AWDL_OUI_2 ||
+      action_body[4] != NW_AWDL_ACTION_TYPE ||
+      action_body[5] == 0u)
+    return -EINVAL;
+
+  size_t total = NW_IEEE80211_HDR_LEN + body_len;
+  if (total > out_cap) return -ENOBUFS;
+
+  const uint8_t *use_da = (!da || mac_is_zero(da)) ? bcast : da;
+  const uint8_t *use_bssid = (!bssid || mac_is_zero(bssid)) ? nw_awdl_default_bssid : bssid;
+
+  if (action_body != out_buf + NW_IEEE80211_HDR_LEN)
+    memmove(out_buf + NW_IEEE80211_HDR_LEN, action_body, body_len);
+
+  write_le16(out_buf + 0u, NW_IEEE80211_FC_MGMT_ACTION);
+  write_le16(out_buf + 2u, 0u);
+  memcpy(out_buf + 4u, use_da, 6u);
+  memcpy(out_buf + 10u, sa, 6u);
+  memcpy(out_buf + 16u, use_bssid, 6u);
+  write_le16(out_buf + 22u, (uint16_t)((seq_num & 0x0fffu) << 4));
 
   *out_len = total;
   return 0;
@@ -750,7 +789,10 @@ enum nw_mgmt_rx_class nw_awdl_classify_rx_frame(const uint8_t *frame, size_t len
 
   uint8_t version = frame[29u];
   uint8_t subtype = frame[30u];
-  if ((version >> 4) != 1u || !awdl_subtype_valid(subtype))
+  /* Matches macOS 27.3 IO80211AWDLPeerManager::actionFrameHasCorrectOUI:
+   * accept any non-zero AWDL version and all Apple AWDL action subtypes
+   * (PSF=0, MIF=3, and auxiliary service/OOB action subtypes). */
+  if (version == 0u)
     return NW_MGMT_RX_MALFORMED;
 
   size_t tlv_len = len - NW_AWDL_MIN_ACTION_FRAME_LEN;
@@ -776,7 +818,9 @@ enum nw_mgmt_rx_class nw_awdl_classify_rx_frame(const uint8_t *frame, size_t len
     out_meta->tlv_count = tlv_count;
   }
 
-  return subtype == NW_AWDL_SUBTYPE_PSF ? NW_MGMT_RX_AWDL_PSF : NW_MGMT_RX_AWDL_MIF;
+  if (subtype == NW_AWDL_SUBTYPE_PSF) return NW_MGMT_RX_AWDL_PSF;
+  if (subtype == NW_AWDL_SUBTYPE_MIF) return NW_MGMT_RX_AWDL_MIF;
+  return NW_MGMT_RX_AWDL_ACTION;
 }
 
 /* ---- Bounded RX Ring & Default-Off Global Hook ---- */
@@ -822,7 +866,8 @@ enum nw_mgmt_rx_class nw_awdl_rx_ring_ingest(struct nw_awdl_rx_ring *ring,
   }
 
   if (cls == NW_MGMT_RX_AWDL_PSF) ring->stats.rx_psf++;
-  else ring->stats.rx_mif++;
+  else if (cls == NW_MGMT_RX_AWDL_MIF) ring->stats.rx_mif++;
+  else ring->stats.rx_action++;
 
   if (ring->count >= NW_AWDL_RX_RING_SLOTS) {
     ring->stats.rx_dropped_full++;
@@ -884,7 +929,9 @@ int nw_awdl_mgmt_rx_hook(const uint8_t *frame, size_t len, uint32_t freq_mhz,
   if (!ring || !ring->enabled) return 0;
 
   enum nw_mgmt_rx_class cls = nw_awdl_rx_ring_ingest(ring, frame, len, freq_mhz, rssi_dbm, rx_ts_us);
-  if (cls == NW_MGMT_RX_AWDL_PSF || cls == NW_MGMT_RX_AWDL_MIF) return 1;
+  if (cls == NW_MGMT_RX_AWDL_PSF || cls == NW_MGMT_RX_AWDL_MIF ||
+      cls == NW_MGMT_RX_AWDL_ACTION)
+    return 1;
   /* Swallow malformed Apple AWDL Action frames so mac80211 does not reflect them. */
   if (cls == NW_MGMT_RX_MALFORMED && frame_has_apple_awdl_prefix(frame, len)) return 1;
   return 0;

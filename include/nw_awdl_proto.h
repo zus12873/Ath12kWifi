@@ -36,15 +36,43 @@ extern "C" {
 #define NW_AWDL_DEFAULT_METRIC           60u      /* macOS standard non-AC metric */
 #define NW_AWDL_DEVCLASS_MACOS           0x01u
 
-/* AWDL TLV types */
-#define NW_AWDL_TLV_CHANSEQ              0x02u
+/* AWDL TLV types (verified against macOS 27.3 26C5035r IO80211AWDLPeer::printTlv) */
+#define NW_AWDL_TLV_SSTH_REQUEST         0x00u
+#define NW_AWDL_TLV_SERVICE_REQUEST      0x01u
+#define NW_AWDL_TLV_SERVICE_RESPONSE     0x02u
+#define NW_AWDL_TLV_NULL_RESPONSE        0x03u
 #define NW_AWDL_TLV_SYNCPARAMS           0x04u
 #define NW_AWDL_TLV_ELECTION             0x05u
 #define NW_AWDL_TLV_SERVICE_PARAMS       0x06u
+#define NW_AWDL_TLV_ENH_DATA_RATE_CAPS   0x07u
+#define NW_AWDL_TLV_ENH_DATA_RATE_OPER   0x08u
+#define NW_AWDL_TLV_INFRA                0x09u
+#define NW_AWDL_TLV_INVITE               0x0au
+#define NW_AWDL_TLV_DBG_STRING           0x0bu
 #define NW_AWDL_TLV_DATA_PATH_STATE      0x0cu
+#define NW_AWDL_TLV_ENCAPSULATED_IP      0x0du
 #define NW_AWDL_TLV_ARPA                 0x10u
+#define NW_AWDL_TLV_IEEE80211_CNTNR      0x11u
+#define NW_AWDL_TLV_CHANSEQ              0x12u
+#define NW_AWDL_TLV_SYNC_TREE_PATH       0x14u
 #define NW_AWDL_TLV_VERSION              0x15u
+#define NW_AWDL_TLV_BLOOM_FILTER         0x16u
+#define NW_AWDL_TLV_NAN_SYNC             0x17u
 #define NW_AWDL_TLV_ELECTION_V2          0x18u
+#define NW_AWDL_TLV_MULTI_PEER_STEERING  0x1du
+#define NW_AWDL_TLV_RANGING              0x1eu
+#define NW_AWDL_TLV_REALTIME_GROUP       0x1fu
+
+/* Channel Sequence encoding modes (verified against parseAwdlChanSeqFromChanSeqTLV) */
+#define NW_AWDL_CHANSEQ_ENC_SIMPLE       0u
+#define NW_AWDL_CHANSEQ_ENC_LEGACY       1u
+#define NW_AWDL_CHANSEQ_ENC_OPCLASS      3u
+
+/* Service Parameters TLV (0x06) bounds (verified against buildServiceParamTlv / tlvCheckBounds) */
+#define NW_AWDL_SERVICE_PARAMS_MIN_VAL_LEN  9u   /* 3 rsv + 2 sui + 4 bitmap (12 B total TLV) */
+#define NW_AWDL_SERVICE_PARAMS_MAX_VAL_LEN  41u  /* 9 + 32 value bytes (44 B total TLV) */
+#define NW_AWDL_SERVICE_PARAMS_MAX_TLV_LEN  44u
+#define NW_AWDL_MAX_SERVICE_TLVS            512u
 
 /* AWDL operating modes (matching Apple80211 oper_mode conventions) */
 #define NW_AWDL_OPER_MODE_OFF            0u
@@ -72,7 +100,7 @@ void nw_awdl_mac_to_ipv6_ll(const uint8_t mac[6], uint8_t out_ipv6[16]);
 
 struct nw_awdl_election_state {
   uint8_t flags;
-  uint8_t id;
+  uint16_t id;
   uint16_t dist_to_master;
   uint8_t master_addr[6];
   uint8_t sync_addr[6];
@@ -95,9 +123,12 @@ struct nw_awdl_peer {
   uint32_t last_phy_tx_us;
   uint32_t last_target_tx_us;
   uint16_t aw_seq;
+  uint16_t service_sui;
+  uint32_t service_bitmap;
   uint8_t chanseq[NW_AWDL_CHANSEQ_LEN];
   bool has_chanseq;
   bool has_election;
+  bool has_service_params;
   struct nw_awdl_election_state election;
   uint64_t escalate_until_ms;
 };
@@ -146,6 +177,9 @@ struct nw_awdl_proto {
   struct nw_awdl_election_state election;
   struct nw_awdl_peer peers[NW_AWDL_MAX_PEERS];
   uint8_t peer_count;
+  uint16_t service_sui;
+  uint16_t service_tlv_len;
+  uint8_t service_tlvs[NW_AWDL_MAX_SERVICE_TLVS];
   struct nw_awdl_proto_stats stats;
 };
 
@@ -154,6 +188,10 @@ int nw_awdl_proto_init(struct nw_awdl_proto *proto, const uint8_t self_mac[6], u
 void nw_awdl_proto_set_enabled(struct nw_awdl_proto *proto, bool enabled, uint32_t oper_mode, uint64_t now_ms);
 void nw_awdl_proto_set_country(struct nw_awdl_proto *proto, const char cc[2]);
 int nw_awdl_proto_set_chanseq_mhz(struct nw_awdl_proto *proto, const uint16_t *freqs_mhz, size_t count);
+int nw_awdl_proto_set_service_tlvs(struct nw_awdl_proto *proto, const uint8_t *tlvs, size_t len);
+int nw_awdl_build_service_params_tlv(uint16_t sui, uint32_t values_bitmap,
+                                     const uint8_t *values, uint8_t *out,
+                                     size_t out_cap, size_t *out_len);
 uint8_t nw_awdl_proto_master_channel(const struct nw_awdl_proto *proto);
 uint8_t nw_awdl_proto_secondary_channel(const struct nw_awdl_proto *proto);
 

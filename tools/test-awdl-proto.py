@@ -83,7 +83,7 @@ if r.returncode != 0:
     sys.stderr.write(r.stderr)
     raise SystemExit("FAIL: freestanding compile check of src/nw_awdl_proto.c failed")
 
-# 4. Verify P2P_DEVICE wdev lifecycle and Bug B/C/D guards in bridge + patched ath12k mac.c.
+# 4. Verify P2P_DEVICE wdev lifecycle and Bug B/C/D + cd88l guards in bridge + patched ath12k mac.c.
 bridge_src = (root / "src/nw_awdl_bridge.c").read_text()
 for needle in (
     "cfg80211_init_wdev(wdev);",
@@ -96,9 +96,18 @@ for needle in (
     "awdl_hw_roc_has_tx_margin",
     "NW_AWDL_ROC_SW_GRACE_MS",
     "wiphy_work_flush(&rdev->wiphy, NULL);",
+    "rt->hw_roc_start_ms = lx_now_ms();",
+    "awdl_offchan_roc_gap_ms",
+    "int nw_wifi_awdl_tx_action(",
+    "int nw_wifi_awdl_set_service_tlvs(",
 ):
     if needle not in bridge_src:
         raise SystemExit(f"FAIL: src/nw_awdl_bridge.c missing required invariant: {needle}")
+if "slot_freq != rt->last_slot_freq" in bridge_src:
+    raise SystemExit("FAIL: src/nw_awdl_bridge.c must not trigger state_changed on slot_freq toggles")
+proto_hdr = (root / "include/nw_awdl_proto.h").read_text()
+if "#define NW_AWDL_TLV_CHANSEQ              0x12u" not in proto_hdr:
+    raise SystemExit("FAIL: include/nw_awdl_proto.h NW_AWDL_TLV_CHANSEQ must be 0x12u")
 mac_src = (root / "out/ath12k-src/mac.c").read_text()
 fn_finish = mac_src[mac_src.index("void __ath12k_mac_scan_finish("):]
 fn_finish = fn_finish[:fn_finish.index("\n}\n")]

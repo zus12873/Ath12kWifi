@@ -303,6 +303,56 @@ int nw_awdl_proto_set_chanseq_mhz(struct nw_awdl_proto *proto, const uint16_t *f
   return 0;
 }
 
+int nw_awdl_proto_set_service_tlvs(struct nw_awdl_proto *proto, const uint8_t *tlvs, size_t len) {
+  if (!proto) return -1;
+  if (len > NW_AWDL_MAX_SERVICE_TLVS) return -1;
+  if (len > 0u) {
+    if (!tlvs || nw_awdl_validate_tlvs(tlvs, len, NULL) != 0) return -1;
+  }
+  bool changed = (proto->service_tlv_len != (uint16_t)len) ||
+                 (len > 0u && memcmp(proto->service_tlvs, tlvs, len) != 0);
+  if (len > 0u) {
+    memcpy(proto->service_tlvs, tlvs, len);
+  }
+  proto->service_tlv_len = (uint16_t)len;
+  if (changed) {
+    proto->service_sui++;
+  }
+  return 0;
+}
+
+int nw_awdl_build_service_params_tlv(uint16_t sui, uint32_t values_bitmap,
+                                     const uint8_t *values, uint8_t *out,
+                                     size_t out_cap, size_t *out_len) {
+  if (!out || !out_len) return -1;
+  if (values_bitmap != 0u && !values) return -1;
+
+  uint16_t val_count = 0u;
+  for (unsigned i = 0u; i < 32u; ++i) {
+    if ((values_bitmap >> i) & 1u) val_count++;
+  }
+  uint16_t tlv_val_len = (uint16_t)(NW_AWDL_SERVICE_PARAMS_MIN_VAL_LEN + val_count);
+  size_t total = NW_AWDL_TLV_HDR_LEN + (size_t)tlv_val_len;
+  if (total > out_cap) return -1;
+
+  out[0] = NW_AWDL_TLV_SERVICE_PARAMS;
+  put_le16(out + 1u, tlv_val_len);
+  out[3] = 0u;
+  out[4] = 0u;
+  out[5] = 0u;
+  put_le16(out + 6u, sui);
+  put_le32(out + 8u, values_bitmap);
+
+  size_t off = 12u;
+  for (unsigned i = 0u; i < 32u; ++i) {
+    if ((values_bitmap >> i) & 1u) {
+      out[off++] = values[i];
+    }
+  }
+  *out_len = total;
+  return 0;
+}
+
 int nw_awdl_election_compare(const struct nw_awdl_election_state *a, const struct nw_awdl_election_state *b) {
   if (!a || !b) return 0;
   if (a->master_metric != b->master_metric) {
@@ -485,8 +535,30 @@ static struct nw_awdl_peer *find_or_alloc_peer(struct nw_awdl_proto *proto, cons
   return victim;
 }
 
+static void parse_chanseq_body(struct nw_awdl_peer *peer, const uint8_t *v, size_t l) {
+  /* Header: count-1(1), encoding(1), duplicate(1), step(1), fill(2) + entries */
+  if (l < 6u) return;
+  uint8_t total_cnt = (uint8_t)(v[0] + 1u);
+  uint8_t cnt = total_cnt > NW_AWDL_CHANSEQ_LEN ? NW_AWDL_CHANSEQ_LEN : total_cnt;
+  uint8_t enc = v[1];
+  if (enc == NW_AWDL_CHANSEQ_ENC_SIMPLE && l >= (size_t)(6u + cnt)) {
+    memset(peer->chanseq, 0, sizeof(peer->chanseq));
+    memcpy(peer->chanseq, v + 6u, cnt);
+    peer->has_chanseq = true;
+  } else if ((enc == NW_AWDL_CHANSEQ_ENC_LEGACY || enc == NW_AWDL_CHANSEQ_ENC_OPCLASS) &&
+             l >= (size_t)(6u + cnt * 2u)) {
+    /* 2-byte entries: {chan, opclass} (enc=3) or {chan, flags} (enc=1) */
+    memset(peer->chanseq, 0, sizeof(peer->chanseq));
+    for (uint8_t i = 0; i < cnt; ++i) {
+      peer->chanseq[i] = v[6u + (size_t)i * 2u];
+    }
+    peer->has_chanseq = true;
+  }
+}
+
 static void parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size_t len) {
   size_t pos = 0u;
+  bool got_v2_election = false;
   while (pos + NW_AWDL_TLV_HDR_LEN <= len) {
     uint8_t t = tlvs[pos];
     uint16_t l = get_le16(tlvs + pos + 1u);
@@ -496,55 +568,43 @@ static void parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size
 
     switch (t) {
       case NW_AWDL_TLV_CHANSEQ: {
-        /* Header: count(1), encoding(1), duplicate(1), step(1), fill(2) + entries */
-        if (l >= 6u) {
-          uint8_t cnt = (uint8_t)(v[0] + 1u);
-          uint8_t enc = v[1];
-          if (cnt > NW_AWDL_CHANSEQ_LEN) cnt = NW_AWDL_CHANSEQ_LEN;
-          if (enc == 0u && l >= (size_t)(6u + cnt)) {
-            memset(peer->chanseq, 0, sizeof(peer->chanseq));
-            memcpy(peer->chanseq, v + 6u, cnt);
-            peer->has_chanseq = true;
-          } else if (enc == 1u && l >= (size_t)(6u + cnt * 2u)) {
-            /* Opclass encoding: {chan, opclass} pairs */
-            memset(peer->chanseq, 0, sizeof(peer->chanseq));
-            for (uint8_t i = 0; i < cnt; ++i) {
-              peer->chanseq[i] = v[6u + (size_t)i * 2u];
-            }
-            peer->has_chanseq = true;
-          }
-        }
+        parse_chanseq_body(peer, v, l);
         break;
       }
       case NW_AWDL_TLV_SYNCPARAMS: {
-        if (l >= 34u) {
-          peer->aw_seq = get_le16(v + 30u);
+        /* 26C5035r parseAwdlSyncParamsTlv offsets: master_addr at +21, aw_seq at +29,
+         * embedded ChanSeq at +33 (min total value len 39 B). */
+        if (l >= 33u) {
+          peer->aw_seq = get_le16(v + 29u);
           if (!peer->has_election) {
-            memcpy(peer->election.master_addr, v + 22u, 6u);
+            memcpy(peer->election.master_addr, v + 21u, 6u);
           }
+        }
+        if (l >= 39u && !peer->has_chanseq) {
+          parse_chanseq_body(peer, v + 33u, l - 33u);
         }
         break;
       }
       case NW_AWDL_TLV_ELECTION: {
-        /* Election v1 (21 bytes): flags(1), id(1), dist(2), pad(1), master(6),
-         * master_counter(4), master_metric(4), self_metric(4) -> 23 bytes total,
-         * or compact 21 bytes without pad. Accept >= 21 bytes. */
-        if (l >= 23u) {
+        /* 26C5035r parseAwdlElectionParamsV1: flags(1), id(2), dist(1), pad(1),
+         * master(6), master_counter(4), master_metric(4), [self_metric(4)] (21..37 B). */
+        if (l >= 21u && !got_v2_election) {
           peer->election.flags = v[0];
-          peer->election.id = v[1];
-          peer->election.dist_to_master = get_le16(v + 2u);
+          peer->election.id = get_le16(v + 1u);
+          peer->election.dist_to_master = v[3];
           memcpy(peer->election.master_addr, v + 5u, 6u);
           memcpy(peer->election.sync_addr, peer->mac, 6u);
           peer->election.master_counter = get_le32(v + 11u);
           peer->election.master_metric = get_le32(v + 15u);
-          peer->election.self_metric = get_le32(v + 19u);
+          peer->election.self_metric = (l >= 23u) ? get_le32(v + 19u) : peer->election.master_metric;
           peer->has_election = true;
         }
         break;
       }
       case NW_AWDL_TLV_ELECTION_V2: {
-        /* Election v2 (36 bytes): master_addr(6), sync_addr(6), master_counter(4),
-         * dist_to_master(4), master_metric(4), self_metric(4), self_counter(4), reserved(4) */
+        /* Election v2 (36 or 40 bytes on macOS 27.3): master_addr(6), sync_addr(6),
+         * master_counter(4), dist_to_master(4), master_metric(4), self_metric(4),
+         * self_counter(4), reserved(4), [extra(4)]. */
         if (l >= 32u) {
           memcpy(peer->election.master_addr, v + 0u, 6u);
           memcpy(peer->election.sync_addr, v + 6u, 6u);
@@ -554,6 +614,15 @@ static void parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size
           peer->election.self_metric = get_le32(v + 24u);
           peer->election.self_counter = get_le32(v + 28u);
           peer->has_election = true;
+          got_v2_election = true;
+        }
+        break;
+      }
+      case NW_AWDL_TLV_SERVICE_PARAMS: {
+        if (l >= NW_AWDL_SERVICE_PARAMS_MIN_VAL_LEN && l <= NW_AWDL_SERVICE_PARAMS_MAX_VAL_LEN) {
+          peer->service_sui = get_le16(v + 3u);
+          peer->service_bitmap = get_le32(v + 5u);
+          peer->has_service_params = true;
         }
         break;
       }
@@ -564,6 +633,8 @@ static void parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size
         }
         break;
       }
+      case NW_AWDL_TLV_SERVICE_REQUEST:
+      case NW_AWDL_TLV_SERVICE_RESPONSE:
       default:
         break;
     }
@@ -686,10 +757,9 @@ int nw_awdl_proto_ingest_rx(struct nw_awdl_proto *proto, const struct nw_awdl_rx
     proto->stats.rx_psf++;
   } else if (meta->awdl_subtype == NW_AWDL_SUBTYPE_MIF) {
     proto->stats.rx_mif++;
-  } else {
-    proto->stats.rx_malformed++;
-    return -1;
   }
+  /* Auxiliary Apple AWDL Action subtypes (carrying 0x01/0x02/0x06 service TLVs)
+   * refresh peer liveness and parse any sync/service TLVs without counting as malformed. */
 
   struct nw_awdl_peer *peer = find_or_alloc_peer(proto, meta->sa, now_ms);
   peer->rssi_dbm = meta->rssi_dbm;
@@ -734,18 +804,51 @@ static int append_tlv(uint8_t *buf, size_t cap, size_t *pos, uint8_t type, const
   return 0;
 }
 
+static bool tlvs_contain_type(const uint8_t *tlvs, size_t len, uint8_t target_type) {
+  size_t pos = 0u;
+  while (pos + NW_AWDL_TLV_HDR_LEN <= len) {
+    uint8_t t = tlvs[pos];
+    uint16_t l = get_le16(tlvs + pos + 1u);
+    pos += NW_AWDL_TLV_HDR_LEN;
+    if (l > len - pos) break;
+    if (t == target_type) return true;
+    pos += l;
+  }
+  return false;
+}
+
+static void encode_chanseq_body(const uint8_t seq[NW_AWDL_CHANSEQ_LEN], uint8_t out[6u + NW_AWDL_CHANSEQ_LEN * 2u]) {
+  memset(out, 0, 6u + NW_AWDL_CHANSEQ_LEN * 2u);
+  out[0] = (uint8_t)(NW_AWDL_CHANSEQ_LEN - 1u);
+  out[1] = NW_AWDL_CHANSEQ_ENC_OPCLASS; /* 3 = Apple IEEE opclass encoding */
+  out[2] = 0u;
+  out[3] = 3u; /* step count */
+  put_le16(out + 4u, 0xffffu);
+  for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+    uint8_t ch = seq[i];
+    out[6u + i * 2u] = ch;
+    out[6u + i * 2u + 1u] = ch ? nw_awdl_freq_to_opclass(nw_awdl_chan_to_freq(ch)) : 0u;
+  }
+}
+
 static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint64_t now_us,
                              uint8_t *out_frame, size_t out_cap, size_t *out_len) {
   if (!proto || !out_frame || !out_len) return -1;
+  if (out_cap < NW_AWDL_MIN_ACTION_FRAME_LEN) return -1;
+
   uint64_t now_ms = now_us / 1000ULL;
-  uint8_t tlvs[512];
+  size_t max_frame = out_cap < NW_AWDL_MAX_FRAME_LEN ? out_cap : NW_AWDL_MAX_FRAME_LEN;
+  uint8_t *tlvs = out_frame + NW_AWDL_MIN_ACTION_FRAME_LEN;
+  size_t tlv_cap = max_frame - NW_AWDL_MIN_ACTION_FRAME_LEN;
   size_t tlen = 0u;
 
   const uint8_t *seq = nw_awdl_proto_is_escalated(proto, now_ms) ? proto->active_chanseq : proto->idle_chanseq;
   uint8_t master_ch = nw_awdl_proto_master_channel(proto);
+  uint8_t cs_v[6u + NW_AWDL_CHANSEQ_LEN * 2u];
+  encode_chanseq_body(seq, cs_v);
 
-  /* 1. Synchronization Parameters TLV (0x04, 34 bytes) */
-  uint8_t sync_v[34];
+  /* 1. Synchronization Parameters TLV (0x04, 33 B sync header + 38 B embedded ChanSeq = 71 B) */
+  uint8_t sync_v[33u + sizeof(cs_v)];
   memset(sync_v, 0, sizeof(sync_v));
   sync_v[0] = master_ch;                       /* next AW channel */
   put_le16(sync_v + 1u, 0u);                   /* tx_down_counter */
@@ -761,40 +864,32 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   sync_v[18] = 3u;                             /* max ext multicast */
   sync_v[19] = 3u;                             /* max ext unicast */
   sync_v[20] = 3u;                             /* max ext AF */
-  memcpy(sync_v + 22u, proto->election.master_addr, 6u);
-  sync_v[28] = proto->presence_mode;
-  put_le16(sync_v + 30u, proto->aw_seq);
-  if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_SYNCPARAMS, sync_v, sizeof(sync_v)) != 0) return -1;
+  memcpy(sync_v + 21u, proto->election.master_addr, 6u);
+  sync_v[27] = proto->presence_mode;
+  sync_v[28] = 0u;                             /* reserved */
+  put_le16(sync_v + 29u, proto->aw_seq);
+  put_le16(sync_v + 31u, 0u);                  /* ap_beacon_alignment_delta */
+  memcpy(sync_v + 33u, cs_v, sizeof(cs_v));
+  if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_SYNCPARAMS, sync_v, sizeof(sync_v)) != 0) return -1;
 
-  /* 2. Channel Sequence TLV (0x02, 6 + 32 = 38 bytes, opclass encoding=1) */
-  uint8_t cs_v[6u + NW_AWDL_CHANSEQ_LEN * 2u];
-  memset(cs_v, 0, sizeof(cs_v));
-  cs_v[0] = (uint8_t)(NW_AWDL_CHANSEQ_LEN - 1u);
-  cs_v[1] = 1u; /* opclass encoding */
-  cs_v[2] = 0u;
-  cs_v[3] = 3u; /* step count */
-  put_le16(cs_v + 4u, 0xffffu);
-  for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
-    uint8_t ch = seq[i];
-    cs_v[6u + i * 2u] = ch;
-    cs_v[6u + i * 2u + 1u] = ch ? nw_awdl_freq_to_opclass(nw_awdl_chan_to_freq(ch)) : 0u;
-  }
-  if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_CHANSEQ, cs_v, sizeof(cs_v)) != 0) return -1;
+  /* 2. Channel Sequence TLV (0x12, 6 + 32 = 38 bytes, opclass encoding=3) */
+  if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_CHANSEQ, cs_v, sizeof(cs_v)) != 0) return -1;
 
-  /* 3. Election Parameters v1 TLV (0x05, 23 bytes) */
+  /* 3. Election Parameters v1 TLV (0x05, 23 bytes; matches parseAwdlElectionParamsV1) */
   uint8_t el1[23];
   memset(el1, 0, sizeof(el1));
   el1[0] = proto->election.flags;
-  el1[1] = proto->election.id;
-  put_le16(el1 + 2u, proto->election.dist_to_master);
+  put_le16(el1 + 1u, proto->election.id);
+  el1[3] = (uint8_t)(proto->election.dist_to_master & 0xffu);
+  el1[4] = 0u;
   memcpy(el1 + 5u, proto->election.master_addr, 6u);
   put_le32(el1 + 11u, proto->election.master_counter);
   put_le32(el1 + 15u, proto->election.master_metric);
   put_le32(el1 + 19u, proto->election.self_metric);
-  if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_ELECTION, el1, sizeof(el1)) != 0) return -1;
+  if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ELECTION, el1, sizeof(el1)) != 0) return -1;
 
-  /* 4. Election Parameters v2 TLV (0x18, 36 bytes) */
-  uint8_t el2[36];
+  /* 4. Election Parameters v2 TLV (0x18, 40 bytes; matches buildAWDLElectionParamsVer2) */
+  uint8_t el2[40];
   memset(el2, 0, sizeof(el2));
   memcpy(el2 + 0u, proto->election.master_addr, 6u);
   memcpy(el2 + 6u, proto->election.sync_addr, 6u);
@@ -803,7 +898,7 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   put_le32(el2 + 20u, proto->election.master_metric);
   put_le32(el2 + 24u, proto->election.self_metric);
   put_le32(el2 + 28u, proto->election.self_counter);
-  if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_ELECTION_V2, el2, sizeof(el2)) != 0) return -1;
+  if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ELECTION_V2, el2, sizeof(el2)) != 0) return -1;
 
   /* 5. Data Path State TLV (0x0C, 12 bytes) */
   uint8_t dp[12];
@@ -814,11 +909,18 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   uint16_t social_map = is_country_ch44_primary_only(proto->country_code) ? 0x0003u : 0x0007u;
   put_le16(dp + 4u, social_map); /* bit0=ch6, bit1=ch44, bit2=ch149 */
   memcpy(dp + 6u, proto->self_mac, 6u);
-  if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_DATA_PATH_STATE, dp, sizeof(dp)) != 0) return -1;
+  if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_DATA_PATH_STATE, dp, sizeof(dp)) != 0) return -1;
 
-  /* 6. Service Parameters TLV (0x06, 6 bytes minimal) */
-  uint8_t sp[6] = {0, 0, 0, 0, 0, 0};
-  if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_SERVICE_PARAMS, sp, sizeof(sp)) != 0) return -1;
+  /* 6. Service Parameters TLV (0x06, Apple 9..41 B value layout per buildServiceParamTlv) */
+  bool caller_has_sp = proto->service_tlv_len > 0u &&
+                       tlvs_contain_type(proto->service_tlvs, proto->service_tlv_len, NW_AWDL_TLV_SERVICE_PARAMS);
+  if (!caller_has_sp) {
+    size_t sp_len = 0u;
+    if (nw_awdl_build_service_params_tlv(proto->service_sui, 0u, NULL,
+                                         tlvs + tlen, tlv_cap - tlen, &sp_len) != 0)
+      return -1;
+    tlen += sp_len;
+  }
 
   /* 7. ARPA TLV (0x10) on MIF frames */
   if (subtype == NW_AWDL_SUBTYPE_MIF && proto->hostname[0] != '\0') {
@@ -828,12 +930,20 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
     arpa[0] = 0x03u; /* ARPA flags */
     arpa[1] = (uint8_t)hlen;
     memcpy(arpa + 2u, proto->hostname, hlen);
-    if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_ARPA, arpa, (uint16_t)(2u + hlen)) != 0) return -1;
+    if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ARPA, arpa, (uint16_t)(2u + hlen)) != 0) return -1;
   }
 
   /* 8. Version TLV (0x15, 2 bytes) */
   uint8_t ver[2] = {NW_AWDL_VERSION_1_0, NW_AWDL_DEVCLASS_MACOS};
-  if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_VERSION, ver, sizeof(ver)) != 0) return -1;
+  if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_VERSION, ver, sizeof(ver)) != 0) return -1;
+
+  /* 9. Caller-supplied DNS-SD / Service TLVs (0x01/0x02/0x06) */
+  if (proto->service_tlv_len > 0u) {
+    if (proto->service_tlv_len <= tlv_cap - tlen) {
+      memcpy(tlvs + tlen, proto->service_tlvs, proto->service_tlv_len);
+      tlen += proto->service_tlv_len;
+    }
+  }
 
   struct nw_awdl_action_tx_params params;
   memset(&params, 0, sizeof(params));

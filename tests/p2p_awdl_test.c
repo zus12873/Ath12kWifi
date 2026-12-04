@@ -654,13 +654,21 @@ static void test_awdl_action_tx_rx(void) {
   CHECK(nw_awdl_mgmt_rx_hook(bad, psf_len, 5745u, -50, 1u) == 1); /* swallowed, not enqueued */
   CHECK(nw_awdl_rx_ring_count(&ring) == 0u);
   bad[1] &= ~0x40u;
-  /* Bad major version */
-  bad[29] = 0x20u;
+  /* Version 0 is malformed; non-zero versions (e.g. macOS 27.3 0xA2) are accepted. */
+  bad[29] = 0x00u;
   CHECK(nw_awdl_classify_rx_frame(bad, psf_len, 5745u, -50, 1u, NULL) == NW_MGMT_RX_MALFORMED);
+  bad[29] = 0xa2u;
+  CHECK(nw_awdl_classify_rx_frame(bad, psf_len, 5745u, -50, 1u, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(meta.awdl_version == 0xa2u);
   bad[29] = 0x10u;
-  /* Bad subtype */
+  /* Auxiliary Apple AWDL Action subtypes (e.g. 0x02 carrying service TLVs) are accepted and consumed. */
   bad[30] = 0x02u;
-  CHECK(nw_awdl_classify_rx_frame(bad, psf_len, 5745u, -50, 1u, NULL) == NW_MGMT_RX_MALFORMED);
+  CHECK(nw_awdl_classify_rx_frame(bad, psf_len, 5745u, -50, 1u, &meta) == NW_MGMT_RX_AWDL_ACTION);
+  CHECK(meta.awdl_subtype == 0x02u);
+  CHECK(nw_awdl_mgmt_rx_hook(bad, psf_len, 5745u, -50, 42u) == 1);
+  CHECK(nw_awdl_rx_ring_count(&ring) == 1u && ring.stats.rx_action == 1u);
+  CHECK(nw_awdl_rx_ring_pop(&ring, &meta, pop_buf, sizeof(pop_buf), &pop_len) == 0);
+  CHECK(meta.awdl_subtype == 0x02u && pop_len == psf_len);
   bad[30] = NW_AWDL_SUBTYPE_PSF;
   /* Multicast SA */
   bad[10] |= 0x01u;
@@ -706,6 +714,40 @@ static void test_awdl_action_tx_rx(void) {
 
   nw_awdl_rx_hook_unbind(&ring);
   CHECK(nw_awdl_mgmt_rx_hook(frame, psf_len, 5745u, -50, 1u) == 0);
+
+  /* Raw Action Frame wrapper (used by nw_wifi_awdl_tx_action) */
+  uint8_t raw_body[16 + 12];
+  memset(raw_body, 0, sizeof(raw_body));
+  raw_body[0] = 0x7fu; raw_body[1] = 0x00u; raw_body[2] = 0x17u; raw_body[3] = 0xf2u;
+  raw_body[4] = 0x08u; raw_body[5] = 0x10u; raw_body[6] = 0x02u; /* auxiliary subtype */
+  raw_body[16] = 0x02u; raw_body[17] = 0x09u; raw_body[18] = 0x00u; /* ServiceResponse TLV */
+  uint8_t wrapped[NW_AWDL_MAX_FRAME_LEN];
+  size_t wlen = 0u;
+  /* NULL DA defaults to broadcast; NULL BSSID defaults to 00:25:00:FF:94:73 */
+  CHECK(nw_awdl_wrap_raw_action_frame(NULL, cdesc.mac, NULL, 0x123u,
+                                      raw_body, sizeof(raw_body),
+                                      wrapped, sizeof(wrapped), &wlen) == 0);
+  CHECK(wlen == NW_IEEE80211_HDR_LEN + sizeof(raw_body));
+  CHECK(wrapped[0] == 0xd0u && wrapped[1] == 0x00u);
+  CHECK(memcmp(wrapped + 4, bcast, 6u) == 0);
+  CHECK(memcmp(wrapped + 10, cdesc.mac, 6u) == 0);
+  CHECK(memcmp(wrapped + 16, nw_awdl_default_bssid, 6u) == 0);
+  CHECK(wrapped[22] == 0x30u && wrapped[23] == 0x12u);
+  CHECK(memcmp(wrapped + 24, raw_body, sizeof(raw_body)) == 0);
+  /* Explicit unicast DA preserved */
+  CHECK(nw_awdl_wrap_raw_action_frame(peer_mac, cdesc.mac, NULL, 0x001u,
+                                      raw_body, sizeof(raw_body),
+                                      wrapped, sizeof(wrapped), &wlen) == 0);
+  CHECK(memcmp(wrapped + 4, peer_mac, 6u) == 0);
+  /* Invalid prefix / version=0 / short body rejected */
+  raw_body[5] = 0x00u;
+  CHECK(nw_awdl_wrap_raw_action_frame(peer_mac, cdesc.mac, NULL, 0x001u,
+                                      raw_body, sizeof(raw_body),
+                                      wrapped, sizeof(wrapped), &wlen) == -EINVAL);
+  raw_body[5] = 0x10u;
+  CHECK(nw_awdl_wrap_raw_action_frame(peer_mac, cdesc.mac, NULL, 0x001u,
+                                      raw_body, 15u,
+                                      wrapped, sizeof(wrapped), &wlen) == -EINVAL);
 }
 
 int main(void) {
