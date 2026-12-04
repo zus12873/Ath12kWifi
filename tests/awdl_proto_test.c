@@ -113,21 +113,45 @@ static void test_schedule_escalation_and_ch6_coex(void) {
   CHECK(nw_awdl_proto_init(&p, self_mac, 0u) == 0);
   nw_awdl_proto_set_enabled(&p, true, NW_AWDL_OPER_MODE_AUTO, 0u);
 
-  /* Default 2/16 5 GHz idle social schedule (slot 0 = ch 44, slot 8 = ch 149):
-   * avoids continuous 2.4 GHz ch 6 residency unless explicitly requested. */
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+  /* World / unset ("XX") default schedule discovers Apple peers across ch 6,
+   * ch 149, and ch 44 even before router association. */
+  CHECK(p.country_code[0] == 'X' && p.country_code[1] == 'X');
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 1u, 100u) == 0u);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 4u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 15u, 100u) == 0u);
-  CHECK(!nw_awdl_proto_ch6_active(&p, 0u));
+  CHECK(nw_awdl_proto_ch6_active(&p, 0u));
+  CHECK(nw_awdl_proto_master_channel(&p) == 149u);
 
-  /* Country setter updates country_code cleanly. */
+  /* Country CN switches to Apple CN primary social channels: ch 6 + ch 149 (master 149). */
+  nw_awdl_proto_set_country(&p, "CN");
+  CHECK(p.country_code[0] == 'C' && p.country_code[1] == 'N');
+  CHECK(nw_awdl_proto_master_channel(&p) == 149u);
+  CHECK(nw_awdl_proto_secondary_channel(&p) == 6u);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 4u, 100u) == 0u);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_ch6_active(&p, 100u));
+
+  /* Country DE switches to ch 6 + ch 44 (master 44, no ch 149). */
   nw_awdl_proto_set_country(&p, "DE");
   CHECK(p.country_code[0] == 'D' && p.country_code[1] == 'E');
+  CHECK(nw_awdl_proto_master_channel(&p) == 44u);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+
+  /* Country US switches to ch 6 + ch 44 (master) + ch 149. */
   nw_awdl_proto_set_country(&p, "US");
   CHECK(p.country_code[0] == 'U' && p.country_code[1] == 'S');
+  CHECK(nw_awdl_proto_master_channel(&p) == 44u);
+  CHECK(nw_awdl_proto_secondary_channel(&p) == 149u);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 4u, 100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
 
-  /* Craft an Ethernet + IPv6 + TCP SYN packet -> triggers 2 s 5 GHz escalation. */
+  /* Switch back to CN and verify TCP SYN escalation + consecutive slot dwell. */
+  nw_awdl_proto_set_country(&p, "CN");
   uint8_t syn_pkt[14 + 40 + 20];
   memset(syn_pkt, 0, sizeof(syn_pkt));
   syn_pkt[12] = 0x86; syn_pkt[13] = 0xdd; /* IPv6 */
@@ -137,12 +161,37 @@ static void test_schedule_escalation_and_ch6_coex(void) {
   CHECK(!nw_awdl_proto_is_escalated(&p, 100u));
   CHECK(nw_awdl_proto_note_tx_eth(&p, syn_pkt, sizeof(syn_pkt), 100u));
   CHECK(nw_awdl_proto_is_escalated(&p, 100u));
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 1u, 100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 1u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 2u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 3u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 9u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  /* Slot 1..3 are 3 consecutive ch 149 slots -> 48 ms dwell (bounded in [20, 64] ms). */
+  CHECK(nw_awdl_proto_consecutive_slot_dwell_ms(&p, 17u) == 48u);
 
-  /* After 2000 ms hold expires, reverts cleanly to 2/16 idle schedule. */
+  /* After 2000 ms hold expires, reverts cleanly to CN idle schedule. */
   CHECK(!nw_awdl_proto_is_escalated(&p, 2101u));
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 1u, 2101u) == 0u);
+
+  /* IPv6 mDNS UDP 5353 (ff02::fb _airdrop._tcp) triggers escalation. */
+  uint8_t mdns_pkt[14 + 40 + 8 + 12];
+  memset(mdns_pkt, 0, sizeof(mdns_pkt));
+  mdns_pkt[12] = 0x86; mdns_pkt[13] = 0xdd;
+  mdns_pkt[14] = 0x60;
+  mdns_pkt[14 + 6] = 17u;                 /* UDP */
+  mdns_pkt[14 + 40 + 2] = 0x14u; mdns_pkt[14 + 40 + 3] = 0xe9u; /* dst port 5353 */
+  CHECK(nw_awdl_proto_note_tx_eth(&p, mdns_pkt, sizeof(mdns_pkt), 2500u));
+  CHECK(nw_awdl_proto_is_escalated(&p, 2600u));
+
+  /* IPv6 ICMPv6 Neighbor Solicitation (type 135) triggers escalation. */
+  uint8_t ns_pkt[14 + 40 + 24];
+  memset(ns_pkt, 0, sizeof(ns_pkt));
+  ns_pkt[12] = 0x86; ns_pkt[13] = 0xdd;
+  ns_pkt[14] = 0x60;
+  ns_pkt[14 + 6] = 58u;                   /* ICMPv6 */
+  ns_pkt[14 + 40] = 135u;                 /* Neighbor Solicitation */
+  CHECK(nw_awdl_proto_note_tx_eth(&p, ns_pkt, sizeof(ns_pkt), 5000u));
+  CHECK(nw_awdl_proto_is_escalated(&p, 5200u));
 
   /* Craft Ethernet + IPv6 + UDP + QUIC Initial (0xC0 long header) -> also escalates. */
   uint8_t quic_pkt[14 + 40 + 8 + 16];
@@ -151,17 +200,21 @@ static void test_schedule_escalation_and_ch6_coex(void) {
   quic_pkt[14] = 0x60;
   quic_pkt[14 + 6] = 17u;                 /* UDP */
   quic_pkt[14 + 40 + 8] = 0xc3u;          /* QUIC Long Header Initial */
-  CHECK(nw_awdl_proto_note_tx_eth(&p, quic_pkt, sizeof(quic_pkt), 3000u));
-  CHECK(nw_awdl_proto_is_escalated(&p, 3500u));
+  CHECK(nw_awdl_proto_note_tx_eth(&p, quic_pkt, sizeof(quic_pkt), 8000u));
+  CHECK(nw_awdl_proto_is_escalated(&p, 8500u));
 
-  /* Custom chanseq validation rejects unsupported frequencies and activates ch 6 BT coex flag. */
+  /* Custom chanseq validation rejects unsupported frequencies and overrides schedule. */
   uint16_t bad_seq[2] = {2437u, 9999u};
   CHECK(nw_awdl_proto_set_chanseq_mhz(&p, bad_seq, 2u) < 0);
+  uint16_t ch44_only[4] = {5220u, 0u, 5220u, 0u};
+  CHECK(nw_awdl_proto_set_chanseq_mhz(&p, ch44_only, 4u) == 0);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 12000u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+  CHECK(!nw_awdl_proto_ch6_active(&p, 12000u));
   uint16_t ch6_seq[4] = {2437u, 0u, 5220u, 0u};
   CHECK(nw_awdl_proto_set_chanseq_mhz(&p, ch6_seq, 4u) == 0);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 6000u) == NW_AWDL_SOCIAL_CH_6_MHZ);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 2u, 6000u) == NW_AWDL_SOCIAL_CH_44_MHZ);
-  CHECK(nw_awdl_proto_ch6_active(&p, 6000u));
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 12000u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 2u, 12000u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+  CHECK(nw_awdl_proto_ch6_active(&p, 12000u));
 }
 
 static void test_data_encap_and_rfc1042_decap(void) {
@@ -246,6 +299,35 @@ static void test_mif_and_peer_table_cap(void) {
   }
   CHECK(host.peer_count == NW_AWDL_MAX_PEERS);
   CHECK(nw_awdl_proto_is_master(&host));
+
+  /* Peer master schedule adoption: when synced to a higher-metric CN Apple peer,
+   * adopt its supported social channel sequence while capping active duty <= 12/16 slots,
+   * and restore default country schedule after the peer ages out. */
+  struct nw_awdl_proto slave, apple_cn;
+  const uint8_t slave_mac[6] = {0x02, 0x30, 0x00, 0x00, 0x00, 0x01};
+  const uint8_t apple_mac[6] = {0x02, 0x30, 0x00, 0x00, 0x00, 0x99};
+  CHECK(nw_awdl_proto_init(&slave, slave_mac, 1000u) == 0);
+  CHECK(nw_awdl_proto_init(&apple_cn, apple_mac, 1000u) == 0);
+  nw_awdl_proto_set_country(&slave, "US");
+  nw_awdl_proto_set_country(&apple_cn, "CN");
+  nw_awdl_proto_set_enabled(&slave, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  nw_awdl_proto_set_enabled(&apple_cn, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  apple_cn.election.self_metric = 500u;
+  apple_cn.election.master_metric = 500u;
+  uint8_t cn_psf[NW_AWDL_MAX_FRAME_LEN];
+  size_t cn_len = 0;
+  CHECK(nw_awdl_proto_build_psf(&apple_cn, 1000000ULL, cn_psf, sizeof(cn_psf), &cn_len) == 0);
+  CHECK(nw_awdl_classify_rx_frame(cn_psf, cn_len, NW_AWDL_SOCIAL_CH_149_MHZ, -42, 1000000ULL, &meta) ==
+        NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, cn_psf, cn_len, 1000u) == 0);
+  CHECK(!nw_awdl_proto_is_master(&slave));
+  CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 0u, 1100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 8u, 1100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 4u, 1100u) == 0u);
+  /* Peer ages out (> 5000 ms) -> reverts to self-master and US default schedule. */
+  nw_awdl_proto_expire_peers(&slave, 7000u);
+  CHECK(nw_awdl_proto_is_master(&slave));
+  CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 4u, 7000u) == NW_AWDL_SOCIAL_CH_44_MHZ);
 }
 
 int main(void) {

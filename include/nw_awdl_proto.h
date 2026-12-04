@@ -135,6 +135,7 @@ struct nw_awdl_proto {
   /* 16-slot channel sequence (IEEE channel numbers; 0 = off/STA home). */
   uint8_t idle_chanseq[NW_AWDL_CHANSEQ_LEN];
   uint8_t active_chanseq[NW_AWDL_CHANSEQ_LEN];
+  bool custom_chanseq;
   uint32_t preferred_5g_freq_mhz;
   uint32_t current_slot_freq_mhz;
   uint64_t aw_epoch_us;
@@ -153,6 +154,8 @@ int nw_awdl_proto_init(struct nw_awdl_proto *proto, const uint8_t self_mac[6], u
 void nw_awdl_proto_set_enabled(struct nw_awdl_proto *proto, bool enabled, uint32_t oper_mode, uint64_t now_ms);
 void nw_awdl_proto_set_country(struct nw_awdl_proto *proto, const char cc[2]);
 int nw_awdl_proto_set_chanseq_mhz(struct nw_awdl_proto *proto, const uint16_t *freqs_mhz, size_t count);
+uint8_t nw_awdl_proto_master_channel(const struct nw_awdl_proto *proto);
+uint8_t nw_awdl_proto_secondary_channel(const struct nw_awdl_proto *proto);
 
 /* ---- Election & Schedule ---- */
 /* Returns >0 if candidate a beats b, <0 if b beats a, 0 if equal. */
@@ -161,6 +164,7 @@ bool nw_awdl_proto_is_master(const struct nw_awdl_proto *proto);
 bool nw_awdl_proto_is_escalated(const struct nw_awdl_proto *proto, uint64_t now_ms);
 uint32_t nw_awdl_proto_slot_freq_mhz(const struct nw_awdl_proto *proto, uint8_t slot, uint64_t now_ms);
 uint32_t nw_awdl_proto_current_freq_mhz(const struct nw_awdl_proto *proto, uint64_t now_ms);
+uint32_t nw_awdl_proto_consecutive_slot_dwell_ms(const struct nw_awdl_proto *proto, uint64_t now_ms);
 bool nw_awdl_proto_ch6_active(const struct nw_awdl_proto *proto, uint64_t now_ms);
 
 /* Inspect outgoing Ethernet/IPv6 frame; escalates to 5 GHz data slots on TCP SYN,

@@ -17,7 +17,7 @@ out.mkdir(parents=True, exist_ok=True)
 subprocess.run(["bash", str(root / "tools/prepare.sh")], check=True)
 
 compiler = shutil.which("clang") or "cc"
-for target in ("wmi.c", "dp_rx.c"):
+for target in ("wmi.c", "dp_rx.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c"):
     chk = [
         compiler, "-fsyntax-only", "-std=gnu11", "-w", "-DCONFIG_ATH12K_DEBUG",
         "-include", "lx_pci.h",
@@ -88,7 +88,7 @@ if r.returncode != 0:
     "hardware_verified": False,
     "sanitizers": ["address", "undefined"],
     "freestanding_checked": True,
-    "patched_ath12k_checked": ["wmi.c", "dp_rx.c"],
+    "patched_ath12k_checked": ["wmi.c", "dp_rx.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c"],
     "output": run.stdout.strip(),
     "source_sha256": {
         str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()

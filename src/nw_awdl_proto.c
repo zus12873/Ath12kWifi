@@ -87,27 +87,99 @@ void nw_awdl_mac_to_ipv6_ll(const uint8_t mac[6], uint8_t out_ipv6[16]) {
   out_ipv6[15] = mac[5];
 }
 
+static bool is_country_cn(const char cc[2]) {
+  return cc[0] == 'C' && cc[1] == 'N';
+}
+
+static bool is_country_ch44_primary_only(const char cc[2]) {
+  /* Regulatory domains where 5 GHz UNII-3 ch 149 is restricted or SRD-limited
+   * and Apple AWDL uses ch 6 + ch 44. */
+  static const char kCh44Only[][2] = {
+    {'D','E'}, {'F','R'}, {'G','B'}, {'E','U'}, {'J','P'}, {'I','T'},
+    {'E','S'}, {'N','L'}, {'S','E'}, {'C','H'}, {'A','T'}, {'B','E'},
+    {'I','E'}, {'P','L'}, {'F','I'}, {'D','K'}, {'N','O'}, {'P','T'},
+    {'G','R'}, {'C','Z'},
+  };
+  for (size_t i = 0; i < sizeof(kCh44Only) / sizeof(kCh44Only[0]); ++i) {
+    if (cc[0] == kCh44Only[i][0] && cc[1] == kCh44Only[i][1]) return true;
+  }
+  return false;
+}
+
+static bool is_country_us_ca(const char cc[2]) {
+  return (cc[0] == 'U' && cc[1] == 'S') || (cc[0] == 'C' && cc[1] == 'A');
+}
+
 static void reset_default_schedules(struct nw_awdl_proto *proto) {
-  /* Lightweight 2/16 idle social schedule (slot 0 = ch 44, slot 8 = ch 149,
-   * avoiding continuous 2.4 GHz ch 6 residency unless explicitly requested or
-   * peer-driven, while keeping STA en0 unstarved). */
   memset(proto->idle_chanseq, 0, sizeof(proto->idle_chanseq));
-  proto->idle_chanseq[0] = 44u;
-  proto->idle_chanseq[8] = 149u;
-
-  /* Active 5 GHz data escalation schedule (slots 0..3 ch 44, 8..11 ch 149,
-   * leaving 8/16 slots free for primary STA en0). */
   memset(proto->active_chanseq, 0, sizeof(proto->active_chanseq));
-  proto->active_chanseq[0] = 44u;
-  proto->active_chanseq[1] = 44u;
-  proto->active_chanseq[2] = 44u;
-  proto->active_chanseq[3] = 44u;
-  proto->active_chanseq[8] = 149u;
-  proto->active_chanseq[9] = 149u;
-  proto->active_chanseq[10] = 149u;
-  proto->active_chanseq[11] = 149u;
 
-  proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_44_MHZ;
+  if (is_country_cn(proto->country_code)) {
+    /* China (CN): Apple AWDL uses 2.4 GHz ch 6 + 5 GHz ch 149 social channels
+     * (ch 149 primary master). Keep 2/16 idle slots and 8/16 escalated slots
+     * so STA en0 always retains >= 50% airtime. */
+    proto->idle_chanseq[0] = 6u;
+    proto->idle_chanseq[8] = 149u;
+
+    proto->active_chanseq[0] = 6u;
+    proto->active_chanseq[1] = 149u;
+    proto->active_chanseq[2] = 149u;
+    proto->active_chanseq[3] = 149u;
+    proto->active_chanseq[8] = 6u;
+    proto->active_chanseq[9] = 149u;
+    proto->active_chanseq[10] = 149u;
+    proto->active_chanseq[11] = 149u;
+
+    proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_149_MHZ;
+  } else if (is_country_ch44_primary_only(proto->country_code)) {
+    /* EU / JP: 2.4 GHz ch 6 + 5 GHz ch 44 social channels. */
+    proto->idle_chanseq[0] = 6u;
+    proto->idle_chanseq[8] = 44u;
+
+    proto->active_chanseq[0] = 6u;
+    proto->active_chanseq[1] = 44u;
+    proto->active_chanseq[2] = 44u;
+    proto->active_chanseq[3] = 44u;
+    proto->active_chanseq[8] = 6u;
+    proto->active_chanseq[9] = 44u;
+    proto->active_chanseq[10] = 44u;
+    proto->active_chanseq[11] = 44u;
+
+    proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_44_MHZ;
+  } else if (is_country_us_ca(proto->country_code)) {
+    /* US / CA: ch 6 + ch 44 (master) + ch 149. */
+    proto->idle_chanseq[0] = 6u;
+    proto->idle_chanseq[4] = 44u;
+    proto->idle_chanseq[8] = 149u;
+
+    proto->active_chanseq[0] = 6u;
+    proto->active_chanseq[1] = 44u;
+    proto->active_chanseq[2] = 44u;
+    proto->active_chanseq[3] = 44u;
+    proto->active_chanseq[8] = 149u;
+    proto->active_chanseq[9] = 149u;
+    proto->active_chanseq[10] = 149u;
+    proto->active_chanseq[11] = 149u;
+
+    proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_44_MHZ;
+  } else {
+    /* World / unset ("XX"): include ch 6 + ch 149 + ch 44 so standalone P2P
+     * AirDrop discovery works in CN, US, and EU before any router 11d beacon. */
+    proto->idle_chanseq[0] = 6u;
+    proto->idle_chanseq[4] = 149u;
+    proto->idle_chanseq[8] = 44u;
+
+    proto->active_chanseq[0] = 6u;
+    proto->active_chanseq[1] = 149u;
+    proto->active_chanseq[2] = 149u;
+    proto->active_chanseq[3] = 149u;
+    proto->active_chanseq[8] = 44u;
+    proto->active_chanseq[9] = 44u;
+    proto->active_chanseq[10] = 44u;
+    proto->active_chanseq[11] = 44u;
+
+    proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_149_MHZ;
+  }
 }
 
 static void reset_self_election(struct nw_awdl_proto *proto) {
@@ -130,8 +202,8 @@ int nw_awdl_proto_init(struct nw_awdl_proto *proto, const uint8_t self_mac[6], u
   memset(proto, 0, sizeof(*proto));
   memcpy(proto->self_mac, self_mac, 6u);
   nw_awdl_mac_to_ipv6_ll(self_mac, proto->self_ipv6_ll);
-  proto->country_code[0] = 'U';
-  proto->country_code[1] = 'S';
+  proto->country_code[0] = 'X';
+  proto->country_code[1] = 'X';
   memcpy(proto->hostname, "sheng-macos", 12u);
   proto->presence_mode = 4u;
   proto->aw_epoch_us = now_ms * 1000ULL;
@@ -151,6 +223,7 @@ void nw_awdl_proto_set_enabled(struct nw_awdl_proto *proto, bool enabled, uint32
     memset(proto->peers, 0, sizeof(proto->peers));
     proto->peer_count = 0u;
     reset_self_election(proto);
+    if (!proto->custom_chanseq) reset_default_schedules(proto);
   } else {
     proto->aw_epoch_us = now_ms * 1000ULL;
     proto->last_psf_ms = 0u;
@@ -161,9 +234,29 @@ void nw_awdl_proto_set_enabled(struct nw_awdl_proto *proto, bool enabled, uint32
 void nw_awdl_proto_set_country(struct nw_awdl_proto *proto, const char cc[2]) {
   if (!proto || !cc) return;
   if (cc[0] >= 'A' && cc[0] <= 'Z' && cc[1] >= 'A' && cc[1] <= 'Z') {
+    bool changed = (proto->country_code[0] != cc[0] || proto->country_code[1] != cc[1]);
     proto->country_code[0] = cc[0];
     proto->country_code[1] = cc[1];
+    if (changed && !proto->custom_chanseq) {
+      reset_default_schedules(proto);
+    }
   }
+}
+
+uint8_t nw_awdl_proto_master_channel(const struct nw_awdl_proto *proto) {
+  if (!proto) return 149u;
+  uint8_t ch = nw_awdl_freq_to_chan(proto->preferred_5g_freq_mhz);
+  if (ch != 0u) return ch;
+  return is_country_cn(proto->country_code) ? 149u : 44u;
+}
+
+uint8_t nw_awdl_proto_secondary_channel(const struct nw_awdl_proto *proto) {
+  if (!proto) return 6u;
+  if (is_country_cn(proto->country_code) || is_country_ch44_primary_only(proto->country_code)) {
+    return 6u;
+  }
+  uint8_t master = nw_awdl_proto_master_channel(proto);
+  return (master == 149u) ? 44u : 149u;
 }
 
 int nw_awdl_proto_set_chanseq_mhz(struct nw_awdl_proto *proto, const uint16_t *freqs_mhz, size_t count) {
@@ -172,6 +265,9 @@ int nw_awdl_proto_set_chanseq_mhz(struct nw_awdl_proto *proto, const uint16_t *f
   }
   uint8_t next[NW_AWDL_CHANSEQ_LEN];
   memset(next, 0, sizeof(next));
+  size_t non_zero = 0u;
+  bool has_ch6 = false;
+  uint16_t last_5g = 0u;
   for (size_t i = 0; i < count; ++i) {
     if (freqs_mhz[i] == 0u) {
       next[i] = 0u;
@@ -181,11 +277,29 @@ int nw_awdl_proto_set_chanseq_mhz(struct nw_awdl_proto *proto, const uint16_t *f
       return -1;
     }
     next[i] = nw_awdl_freq_to_chan(freqs_mhz[i]);
+    non_zero++;
+    if (next[i] == 6u) has_ch6 = true;
     if (freqs_mhz[i] >= 5180u) {
+      last_5g = freqs_mhz[i];
       proto->preferred_5g_freq_mhz = freqs_mhz[i];
     }
   }
   memcpy(proto->idle_chanseq, next, sizeof(next));
+  if (non_zero >= 4u) {
+    memcpy(proto->active_chanseq, next, sizeof(next));
+  } else if (last_5g != 0u) {
+    uint8_t ch5 = nw_awdl_freq_to_chan(last_5g);
+    memset(proto->active_chanseq, 0, sizeof(proto->active_chanseq));
+    proto->active_chanseq[0] = has_ch6 ? 6u : ch5;
+    proto->active_chanseq[1] = ch5;
+    proto->active_chanseq[2] = ch5;
+    proto->active_chanseq[3] = ch5;
+    proto->active_chanseq[8] = has_ch6 ? 6u : ch5;
+    proto->active_chanseq[9] = ch5;
+    proto->active_chanseq[10] = ch5;
+    proto->active_chanseq[11] = ch5;
+  }
+  proto->custom_chanseq = true;
   return 0;
 }
 
@@ -236,6 +350,24 @@ uint32_t nw_awdl_proto_current_freq_mhz(const struct nw_awdl_proto *proto, uint6
   return nw_awdl_proto_slot_freq_mhz(proto, slot, now_ms);
 }
 
+uint32_t nw_awdl_proto_consecutive_slot_dwell_ms(const struct nw_awdl_proto *proto, uint64_t now_ms) {
+  if (!proto || !proto->enabled) return 0u;
+  uint64_t now_us = now_ms * 1000ULL;
+  uint64_t delta_us = (now_us >= proto->aw_epoch_us) ? (now_us - proto->aw_epoch_us) : 0ULL;
+  uint8_t slot = (uint8_t)((delta_us / 16384ULL) % NW_AWDL_CHANSEQ_LEN);
+  const uint8_t *seq = nw_awdl_proto_is_escalated(proto, now_ms) ? proto->active_chanseq : proto->idle_chanseq;
+  uint8_t ch = seq[slot];
+  if (ch == 0u) return 0u;
+  uint32_t run = 1u;
+  while (run < 4u && seq[(slot + run) % NW_AWDL_CHANSEQ_LEN] == ch) {
+    run++;
+  }
+  uint32_t dwell = run * NW_AWDL_SLOT_MS;
+  if (dwell < 20u) dwell = 20u;
+  if (dwell > 64u) dwell = 64u;
+  return dwell;
+}
+
 bool nw_awdl_proto_ch6_active(const struct nw_awdl_proto *proto, uint64_t now_ms) {
   if (!proto || !proto->enabled) return false;
   if (proto->current_slot_freq_mhz == NW_AWDL_SOCIAL_CH_6_MHZ) return true;
@@ -272,11 +404,13 @@ bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, 
   bool escalate = false;
 
   if (next_hdr == 6u && len >= l4_off + 20u) {
-    /* IPv6 TCP: escalate on SYN (0x02) or TLS ClientHello (0x16 0x03). */
+    /* IPv6 TCP: escalate on SYN (0x02), TLS ClientHello (0x16 0x03), or AirDrop port 8770. */
     const uint8_t *tcp = eth + l4_off;
+    uint16_t sport = get_be16(tcp + 0u);
+    uint16_t dport = get_be16(tcp + 2u);
     uint8_t tcp_flags = tcp[13];
     size_t tcp_hlen = (size_t)((tcp[12] >> 4) & 0x0fu) * 4u;
-    if ((tcp_flags & 0x02u) != 0u) {
+    if ((tcp_flags & 0x02u) != 0u || sport == 8770u || dport == 8770u) {
       escalate = true;
     } else if (tcp_hlen >= 20u && len >= l4_off + tcp_hlen + 3u) {
       const uint8_t *app = eth + l4_off + tcp_hlen;
@@ -284,11 +418,23 @@ bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, 
         escalate = true;
       }
     }
-  } else if (next_hdr == 17u && len >= l4_off + 8u + 5u) {
-    /* IPv6 UDP: escalate on QUIC v1/v2 Long Header Initial (first byte 0xC0..0xCF). */
+  } else if (next_hdr == 17u && len >= l4_off + 8u) {
+    /* IPv6 UDP: escalate on mDNS (UDP 5353, _airdrop._tcp) or QUIC Initial (0xC0..0xCF). */
     const uint8_t *udp = eth + l4_off;
-    const uint8_t *quic = udp + 8u;
-    if ((quic[0] & 0xf0u) == 0xc0u) {
+    uint16_t sport = get_be16(udp + 0u);
+    uint16_t dport = get_be16(udp + 2u);
+    if (sport == 5353u || dport == 5353u) {
+      escalate = true;
+    } else if (len >= l4_off + 8u + 5u) {
+      const uint8_t *quic = udp + 8u;
+      if ((quic[0] & 0xf0u) == 0xc0u) {
+        escalate = true;
+      }
+    }
+  } else if (next_hdr == 58u && len >= l4_off + 4u) {
+    /* IPv6 ICMPv6 Neighbor Solicitation (135) / Advertisement (136) for AWDL link-local peers. */
+    uint8_t icmp_type = eth[l4_off];
+    if (icmp_type == 135u || icmp_type == 136u) {
       escalate = true;
     }
   }
@@ -482,6 +628,45 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
     } else {
       proto->stats.resync_suppressed++;
     }
+
+    /* Adopt master's supported channel sequence when synced to an Apple peer
+     * (keeping >= 4 free slots out of 16 so primary STA en0 is never starved). */
+    if (best_peer->has_chanseq && !proto->custom_chanseq) {
+      uint8_t adopted_active[NW_AWDL_CHANSEQ_LEN];
+      uint8_t adopted_idle[NW_AWDL_CHANSEQ_LEN];
+      memset(adopted_active, 0, sizeof(adopted_active));
+      memset(adopted_idle, 0, sizeof(adopted_idle));
+      uint8_t active_used = 0u;
+      uint8_t idle_used = 0u;
+      uint32_t pref_5g = 0u;
+      for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+        uint8_t ch = best_peer->chanseq[i];
+        uint32_t freq = ch ? nw_awdl_chan_to_freq(ch) : 0u;
+        if (freq == 0u || !nw_awdl_is_supported_channel(freq)) continue;
+        if (freq >= 5180u && pref_5g == 0u) pref_5g = freq;
+        if (active_used < 12u) {
+          adopted_active[i] = ch;
+          active_used++;
+        }
+        if ((i == 0u || i == 4u || i == 8u || i == 12u || nw_awdl_is_social_channel(freq)) &&
+            idle_used < 4u) {
+          adopted_idle[i] = ch;
+          idle_used++;
+        }
+      }
+      if (active_used > 0u) {
+        memcpy(proto->active_chanseq, adopted_active, sizeof(adopted_active));
+        if (idle_used > 0u) {
+          memcpy(proto->idle_chanseq, adopted_idle, sizeof(adopted_idle));
+        }
+        if (pref_5g != 0u) {
+          proto->preferred_5g_freq_mhz = pref_5g;
+        }
+      }
+    }
+  } else if (parent_changed && !proto->custom_chanseq) {
+    /* Reverted to self-master: restore country-appropriate social schedule. */
+    reset_default_schedules(proto);
   }
 }
 
@@ -557,8 +742,7 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   size_t tlen = 0u;
 
   const uint8_t *seq = nw_awdl_proto_is_escalated(proto, now_ms) ? proto->active_chanseq : proto->idle_chanseq;
-  uint8_t master_ch = nw_awdl_freq_to_chan(proto->preferred_5g_freq_mhz);
-  if (master_ch == 0u) master_ch = 44u;
+  uint8_t master_ch = nw_awdl_proto_master_channel(proto);
 
   /* 1. Synchronization Parameters TLV (0x04, 34 bytes) */
   uint8_t sync_v[34];
@@ -627,7 +811,8 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   put_le16(dp + 0u, 0x0007u); /* country + social map + AWDL addr present */
   dp[2] = (uint8_t)proto->country_code[0];
   dp[3] = (uint8_t)proto->country_code[1];
-  put_le16(dp + 4u, 0x0007u); /* social ch 6/44/149 supported */
+  uint16_t social_map = is_country_ch44_primary_only(proto->country_code) ? 0x0003u : 0x0007u;
+  put_le16(dp + 4u, social_map); /* bit0=ch6, bit1=ch44, bit2=ch149 */
   memcpy(dp + 6u, proto->self_mac, 6u);
   if (append_tlv(tlvs, sizeof(tlvs), &tlen, NW_AWDL_TLV_DATA_PATH_STATE, dp, sizeof(dp)) != 0) return -1;
 

@@ -59,11 +59,12 @@
  	}
 --- a/dp_rx.c
 +++ b/dp_rx.c
-@@ -1391,6 +1391,16 @@
+@@ -1391,6 +1391,17 @@
  	    !(is_mcbc && rx_status->flag & RX_FLAG_DECRYPTED))
  		rx_status->flag |= RX_FLAG_8023;
  
-+	if (decap == DP_RX_DECAP_TYPE_NATIVE_WIFI) {
++	if (decap == DP_RX_DECAP_TYPE_NATIVE_WIFI ||
++	    decap == DP_RX_DECAP_TYPE_RAW) {
 +		extern int nw_awdl_data_rx_hook(const u8 *frame, size_t len,
 +						u32 freq_mhz, s8 rssi_dbm);
 +		if (nw_awdl_data_rx_hook(msdu->data, msdu->len, status->freq,
@@ -76,3 +77,173 @@
  	ieee80211_rx_napi(ath12k_pdev_dp_to_hw(dp_pdev), pubsta, msdu, napi);
  }
  EXPORT_SYMBOL(ath12k_dp_rx_deliver_msdu);
+--- a/mac.c
++++ b/mac.c
+@@ -13748,6 +13748,14 @@
+ 	arg->dwell_time_passive = scan_time_msec;
+ 	arg->max_scan_time = scan_time_msec;
+ 	arg->scan_f_passive = 1;
++	if (vif->type == NL80211_IFTYPE_P2P_DEVICE) {
++		extern int nw_awdl_bridge_is_active(void);
++		if (nw_awdl_bridge_is_active()) {
++			arg->scan_f_promisc_mode = 1;
++			arg->scan_f_offchan_mgmt_tx = 1;
++			arg->scan_f_offchan_data_tx = 1;
++		}
++	}
+ 	arg->burst_duration = duration;
+ 
+ 	ret = ath12k_start_scan(ar, arg);
+@@ -14975,6 +14983,16 @@
+ 	}
+ }
+ 
++static int ath12k_awdl_rx_filter_cb(void *hw_ctx, int enable)
++{
++	struct ath12k_base *ab = hw_ctx;
++	extern int ath12k_dp_rxdma_ring_sel_config_wcn7850_awdl(struct ath12k_base *ab,
++								bool enable);
++	if (!ab || ab->hw_params->rxdma1_enable || !ab->hw_params->rx_mac_buf_ring)
++		return 0;
++	return ath12k_dp_rxdma_ring_sel_config_wcn7850_awdl(ab, enable != 0);
++}
++
+ int ath12k_mac_register(struct ath12k_hw_group *ag)
+ {
+ 	struct ath12k_hw *ah;
+@@ -14989,6 +15007,18 @@
+ 			goto err;
+ 	}
+ 
++	if (ag->num_hw > 0) {
++		ah = ath12k_ag_to_ah(ag, 0);
++		if (ah && ah->num_radio > 0 && ah->radio[0].ab &&
++		    ah->radio[0].ab->hw_params->rx_mac_buf_ring &&
++		    !ah->radio[0].ab->hw_params->rxdma1_enable) {
++			extern void nw_awdl_bridge_register_rx_filter(
++				int (*fn)(void *, int), void *hw_ctx);
++			nw_awdl_bridge_register_rx_filter(ath12k_awdl_rx_filter_cb,
++							  ah->radio[0].ab);
++		}
++	}
++
+ 	return 0;
+ 
+ err:
+@@ -15007,6 +15037,9 @@
+ {
+ 	struct ath12k_hw *ah;
+ 	int i;
++	extern void nw_awdl_bridge_register_rx_filter(int (*fn)(void *, int),
++						      void *hw_ctx);
++	nw_awdl_bridge_register_rx_filter(NULL, NULL);
+ 
+ 	for (i = ag->num_hw - 1; i >= 0; i--) {
+ 		ah = ath12k_ag_to_ah(ag, i);
+--- a/wifi7/hw.c
++++ b/wifi7/hw.c
+@@ -834,7 +834,15 @@
+ 		is_mcast = is_multicast_ether_addr(eth->h_dest);
+ 
+ 		skb_cb->flags |= ATH12K_SKB_HW_80211_ENCAP;
+-	} else if (ieee80211_is_mgmt(hdr->frame_control)) {
++	} else if (ieee80211_is_mgmt(hdr->frame_control) ||
++		   vif->type == NL80211_IFTYPE_P2P_DEVICE) {
++		if (!ieee80211_is_mgmt(hdr->frame_control)) {
++			extern int nw_awdl_is_data_frame(const u8 *frame, size_t len);
++			if (!nw_awdl_is_data_frame(skb->data, skb->len)) {
++				ieee80211_free_txskb(hw, skb);
++				return;
++			}
++		}
+ 		if (sta && sta->mlo)
+ 			skb_cb->flags |= ATH12K_SKB_MLO_STA;
+ 
+--- a/wifi7/dp_rx.c
++++ b/wifi7/dp_rx.c
+@@ -1701,9 +1701,36 @@
+ 		}
+ 		fallthrough;
+ 	default:
+-		/* TODO: Review other rxdma error code to check if anything is
+-		 * worth reporting to mac80211
+-		 */
++		/* Unassociated AWDL Data frames (BSSID 00:25:00:FF:94:73) accepted via
++		 * WCN7850 MD/MO RXDMA filters can surface here without an AST peer;
++		 * deliver valid non-FCS-error AWDL frames directly to the AWDL bridge
++		 * while keeping drop=true so en0/mac80211 never sees stray traffic. */
++		{
++			extern int nw_awdl_bridge_is_active(void);
++			extern int nw_awdl_is_data_frame(const u8 *frame, size_t len);
++			extern int nw_awdl_data_rx_hook(const u8 *frame, size_t len,
++							u32 freq_mhz, s8 rssi_dbm);
++			if (nw_awdl_bridge_is_active() &&
++			    !(rx_info->err_bitmap & HAL_RX_MPDU_ERR_FCS) &&
++			    !rxcb->is_continuation &&
++			    (rx_info->decap_type == DP_RX_DECAP_TYPE_NATIVE_WIFI ||
++			     rx_info->decap_type == DP_RX_DECAP_TYPE_RAW)) {
++				u32 hdr_sz = dp->ab->hal.hal_desc_sz;
++				u32 off = hdr_sz + rx_info->l3_pad_bytes;
++				u32 flen = rx_info->msdu_len;
++				if (off + flen <= DP_RX_BUFFER_SIZE) {
++					if (rx_info->decap_type == DP_RX_DECAP_TYPE_RAW &&
++					    flen > FCS_LEN)
++						flen -= FCS_LEN;
++					if (nw_awdl_is_data_frame(msdu->data + off, flen)) {
++						ath12k_dp_rx_h_ppdu(dp_pdev, rx_info);
++						nw_awdl_data_rx_hook(msdu->data + off, flen,
++								     rx_info->rx_status->freq,
++								     (s8)rx_info->rx_status->signal);
++					}
++				}
++			}
++		}
+ 		drop = true;
+ 		break;
+ 	}
+@@ -2107,6 +2134,45 @@
+ 	return ret;
+ }
+ 
++int ath12k_dp_rxdma_ring_sel_config_wcn7850_awdl(struct ath12k_base *ab, bool enable)
++{
++	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++	struct htt_rx_ring_tlv_filter tlv_filter = {};
++	u32 ring_id;
++	int ret = 0;
++	u32 hal_rx_desc_sz = ab->hal.hal_desc_sz;
++	int i;
++
++	if (!enable)
++		return ath12k_dp_rxdma_ring_sel_config_wcn7850(ab);
++
++	tlv_filter.rx_filter = HTT_RX_TLV_FLAGS_RXDMA_RING;
++	tlv_filter.pkt_filter_flags2 = HTT_RX_FP_CTRL_PKT_FILTER_TLV_FLAGS2_BAR;
++	tlv_filter.pkt_filter_flags3 = HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
++					HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
++					HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_NULL_DATA |
++					HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
++					HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
++					HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
++					HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_UCAST;
++	tlv_filter.offset_valid = true;
++	tlv_filter.rx_packet_offset = hal_rx_desc_sz;
++	tlv_filter.rx_header_offset = offsetof(struct hal_rx_desc_wcn7850, pkt_hdr_tlv);
++	tlv_filter.rx_mpdu_start_offset =
++		ath12k_hal_rx_desc_get_mpdu_start_offset_wcn7850();
++	tlv_filter.rx_msdu_end_offset =
++		ath12k_hal_rx_desc_get_msdu_end_offset_wcn7850();
++
++	for (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {
++		ring_id = dp->rx_mac_buf_ring[i].ring_id;
++		ret = ath12k_dp_tx_htt_rx_filter_setup(ab, ring_id, i,
++						       HAL_RXDMA_BUF,
++						       DP_RXDMA_REFILL_RING_SIZE,
++						       &tlv_filter);
++	}
++	return ret;
++}
++
+ int ath12k_dp_rxdma_ring_sel_config_qcc2072(struct ath12k_base *ab)
+ {
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);

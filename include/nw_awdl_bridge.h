@@ -17,7 +17,18 @@ unsigned nw_awdl_bridge_next_wait_ms(unsigned maximum);
 int nw_awdl_bridge_pending(void);
 void nw_awdl_bridge_shutdown(void);
 
-/* Default-off hooks called from patched ath12k WMI scan events and DP native-wifi RX.
+/* Optional hardware RXDMA filter callback registered by ath12k (WCN7850) so
+ * unassociated AWDL Data frames (BSSID 00:25:00:FF:94:73) are received while
+ * AWDL is active and stock FP-only filtering is restored when AWDL stops. */
+typedef int (*nw_awdl_hw_rx_filter_fn)(void *hw_ctx, int enable);
+void nw_awdl_bridge_register_rx_filter(nw_awdl_hw_rx_filter_fn fn, void *hw_ctx);
+void nw_awdl_bridge_notify_country(const char cc[2]);
+
+/* Lock-free fast-path predicates called by patched ath12k TX/RX/ROC paths. */
+int nw_awdl_bridge_is_active(void);
+int nw_awdl_is_data_frame(const uint8_t *frame, size_t len);
+
+/* Default-off hooks called from patched ath12k WMI scan events and DP native-wifi/raw RX.
  * Both return immediately with zero locking when AWDL is disabled. */
 void nw_awdl_scan_event_hook(uint32_t freq_mhz, int is_foreign_chan,
                              int is_completed, int is_error);

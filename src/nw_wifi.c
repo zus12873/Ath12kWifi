@@ -7,6 +7,7 @@
 #include "nw_mhi.h"
 #include "nw_qrtr.h"
 #include "nw_mainline.h"
+#include "nw_awdl_bridge.h"
 #include "nw_wifi.h"
 #include "nw_board.h"
 #include "nw_events.h"
@@ -336,6 +337,7 @@ static void diag_refresh(void) {
   snprintf(g_diag_summary, sizeof g_diag_summary, "%s", buf);
   memcpy(g_country, cc, 3);
   lx_shared_spin_unlock(&g_diag_lock);
+  nw_awdl_bridge_notify_country(cc);
 }
 size_t nw_wifi_diag_summary(char *text, size_t size) {
   if (!text || !size) return 0;
