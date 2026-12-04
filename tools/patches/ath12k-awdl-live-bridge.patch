@@ -79,7 +79,35 @@
  EXPORT_SYMBOL(ath12k_dp_rx_deliver_msdu);
 --- a/mac.c
 +++ b/mac.c
-@@ -13748,6 +13748,14 @@
+@@ -5147,15 +5147,15 @@
+ 	switch (ar->scan.state) {
+ 	case ATH12K_SCAN_IDLE:
+ 		break;
++	case ATH12K_SCAN_STARTING:
+ 	case ATH12K_SCAN_RUNNING:
+ 	case ATH12K_SCAN_ABORTING:
+-		if (ar->scan.is_roc && ar->scan.roc_notify)
+-			ieee80211_remain_on_channel_expired(hw);
+-		fallthrough;
+-	case ATH12K_SCAN_STARTING:
+ 		cancel_delayed_work(&ar->scan.timeout);
+ 		complete_all(&ar->scan.completed);
+ 		wiphy_work_queue(ar->ah->hw->wiphy, &ar->scan.vdev_clean_wk);
++		if (ar->scan.state != ATH12K_SCAN_STARTING &&
++		    ar->scan.is_roc && ar->scan.roc_notify)
++			ieee80211_remain_on_channel_expired(hw);
+ 		break;
+ 	}
+ }
+@@ -5252,6 +5252,7 @@
+ 
+ 	wiphy_lock(ath12k_ar_to_hw(ar)->wiphy);
+ 	ath12k_scan_abort(ar);
++	wiphy_work_flush(ath12k_ar_to_hw(ar)->wiphy, &ar->scan.vdev_clean_wk);
+ 	wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
+ }
+ 
+@@ -13748,6 +13749,14 @@
  	arg->dwell_time_passive = scan_time_msec;
  	arg->max_scan_time = scan_time_msec;
  	arg->scan_f_passive = 1;
@@ -94,7 +122,7 @@
  	arg->burst_duration = duration;
  
  	ret = ath12k_start_scan(ar, arg);
-@@ -14975,6 +14983,16 @@
+@@ -14975,6 +14984,16 @@
  	}
  }
  
@@ -111,7 +139,7 @@
  int ath12k_mac_register(struct ath12k_hw_group *ag)
  {
  	struct ath12k_hw *ah;
-@@ -14989,6 +15007,18 @@
+@@ -14989,6 +15008,18 @@
  			goto err;
  	}
  
@@ -130,7 +158,7 @@
  	return 0;
  
  err:
-@@ -15007,6 +15037,9 @@
+@@ -15007,6 +15038,9 @@
  {
  	struct ath12k_hw *ah;
  	int i;

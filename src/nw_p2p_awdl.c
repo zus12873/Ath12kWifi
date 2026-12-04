@@ -62,7 +62,7 @@ int nw_p2p_derive_mac(const uint8_t primary_mac[6], uint8_t vdev_slot, uint8_t o
 
 bool nw_p2p_sta_coex_allows_create(const struct nw_sta_coex_state *coex) {
   if (!coex) return false;
-  return coex->radio_enabled && !coex->sleeping;
+  return coex->radio_enabled && !coex->sleeping && !coex->scanning && !coex->authenticating;
 }
 
 bool nw_p2p_sta_coex_allows_roc(const struct nw_sta_coex_state *coex) {
@@ -203,6 +203,7 @@ int nw_vdev_create_secondary(struct nw_vdev_table *table, enum nw_vdev_role role
   if (!role_is_secondary(role)) return -EINVAL;
   if (!coex->radio_enabled) return -ENETDOWN;
   if (coex->sleeping) return -EHOSTDOWN;
+  if (!nw_p2p_sta_coex_allows_create(coex)) return -EBUSY;
 
   /* WCN7850 ath12k iface_combinations allows at most one P2P_DEVICE/AWDL VDEV. */
   if (role_is_p2p_device_class(role)) {
@@ -375,6 +376,11 @@ void nw_roc_init(struct nw_roc_engine *roc, const struct nw_roc_ops *ops, void *
   roc->ops_ctx = ctx;
 }
 
+void nw_roc_set_sw_timeout_grace(struct nw_roc_engine *roc, uint32_t grace_ms) {
+  if (!roc) return;
+  roc->sw_timeout_grace_ms = grace_ms;
+}
+
 int nw_roc_request(struct nw_roc_engine *roc, const struct nw_vdev_table *vdevs,
                    const struct nw_sta_coex_state *coex, uint8_t vdev_id,
                    uint32_t freq_mhz, uint32_t dwell_ms, uint64_t now_ms,
@@ -449,7 +455,7 @@ int nw_roc_on_foreign_chan(struct nw_roc_engine *roc, uint32_t freq_mhz, uint64_
 
   roc->state = NW_ROC_ON_CHANNEL;
   roc->on_channel_at_ms = now_ms;
-  roc->deadline_ms = now_ms + roc->dwell_ms;
+  roc->deadline_ms = now_ms + (uint64_t)roc->dwell_ms + (uint64_t)roc->sw_timeout_grace_ms;
 
   if (roc->ops.on_ready)
     roc->ops.on_ready(roc->ops_ctx, roc->cookie, roc->target_freq_mhz, roc->dwell_ms);
@@ -558,11 +564,26 @@ void nw_roc_on_scan_complete(struct nw_roc_engine *roc, bool fw_error) {
     roc->ops.on_ended(roc->ops_ctx, cookie, target_freq, home_freq, reason);
 }
 
+uint32_t nw_roc_remaining_dwell_ms(const struct nw_roc_engine *roc, uint64_t now_ms) {
+  if (!roc || roc->state != NW_ROC_ON_CHANNEL) return 0u;
+  uint64_t hw_end = roc->on_channel_at_ms + (uint64_t)roc->dwell_ms;
+  if (time_reached(now_ms, hw_end)) return 0u;
+  uint64_t diff = hw_end - now_ms;
+  return diff > (uint64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)diff;
+}
+
 bool nw_roc_can_tx_offchan(const struct nw_roc_engine *roc, uint8_t vdev_id, uint32_t freq_mhz) {
   if (!roc) return false;
   return roc->state == NW_ROC_ON_CHANNEL &&
          roc->vdev_id == vdev_id &&
          roc->target_freq_mhz == freq_mhz;
+}
+
+bool nw_roc_can_tx_offchan_with_margin(const struct nw_roc_engine *roc, uint8_t vdev_id,
+                                       uint32_t freq_mhz, uint64_t now_ms,
+                                       uint32_t min_remain_ms) {
+  if (!nw_roc_can_tx_offchan(roc, vdev_id, freq_mhz)) return false;
+  return nw_roc_remaining_dwell_ms(roc, now_ms) >= min_remain_ms;
 }
 
 /* ---- Apple AWDL Vendor-Specific Action Frame TX Builder & RX Classifier ---- */

@@ -237,6 +237,7 @@ struct nw_roc_engine {
   uint32_t target_freq_mhz;
   uint32_t home_freq_mhz;
   uint32_t dwell_ms;
+  uint32_t sw_timeout_grace_ms;
   uint64_t requested_at_ms;
   uint64_t on_channel_at_ms;
   uint64_t deadline_ms;
@@ -250,6 +251,7 @@ bool nw_awdl_is_social_channel(uint32_t freq_mhz);
 bool nw_awdl_is_supported_channel(uint32_t freq_mhz);
 
 void nw_roc_init(struct nw_roc_engine *roc, const struct nw_roc_ops *ops, void *ctx);
+void nw_roc_set_sw_timeout_grace(struct nw_roc_engine *roc, uint32_t grace_ms);
 int nw_roc_request(struct nw_roc_engine *roc, const struct nw_vdev_table *vdevs,
                    const struct nw_sta_coex_state *coex, uint8_t vdev_id,
                    uint32_t freq_mhz, uint32_t dwell_ms, uint64_t now_ms,
@@ -257,10 +259,14 @@ int nw_roc_request(struct nw_roc_engine *roc, const struct nw_vdev_table *vdevs,
 int nw_roc_on_foreign_chan(struct nw_roc_engine *roc, uint32_t freq_mhz, uint64_t now_ms);
 uint32_t nw_roc_tick(struct nw_roc_engine *roc, uint64_t now_ms);
 uint32_t nw_roc_next_wait_ms(const struct nw_roc_engine *roc, uint64_t now_ms);
+uint32_t nw_roc_remaining_dwell_ms(const struct nw_roc_engine *roc, uint64_t now_ms);
 int nw_roc_cancel(struct nw_roc_engine *roc, uint64_t cookie, enum nw_roc_end_reason reason);
 int nw_roc_preempt(struct nw_roc_engine *roc, enum nw_roc_end_reason reason);
 void nw_roc_on_scan_complete(struct nw_roc_engine *roc, bool fw_error);
 bool nw_roc_can_tx_offchan(const struct nw_roc_engine *roc, uint8_t vdev_id, uint32_t freq_mhz);
+bool nw_roc_can_tx_offchan_with_margin(const struct nw_roc_engine *roc, uint8_t vdev_id,
+                                       uint32_t freq_mhz, uint64_t now_ms,
+                                       uint32_t min_remain_ms);
 int nw_vdev_delete_guarded(struct nw_vdev_table *table, const struct nw_roc_engine *roc,
                            uint8_t vdev_id, struct nw_vdev_wmi_delete_desc *out_desc);
 

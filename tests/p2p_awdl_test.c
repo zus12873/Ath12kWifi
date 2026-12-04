@@ -105,6 +105,17 @@ static void test_vdev_lifecycle(void) {
   coex.sleeping = false;
   CHECK(nw_p2p_sta_coex_allows_create(&coex));
 
+  /* Bug D regression: STA scanning and authenticating must block P2P_DEVICE creation */
+  coex.scanning = true;
+  CHECK(!nw_p2p_sta_coex_allows_create(&coex));
+  CHECK(nw_vdev_create_secondary(&table, NW_VDEV_ROLE_AWDL, NULL, &coex, &vid, &cdesc) == -EBUSY);
+  coex.scanning = false;
+  coex.authenticating = true;
+  CHECK(!nw_p2p_sta_coex_allows_create(&coex));
+  CHECK(nw_vdev_create_secondary(&table, NW_VDEV_ROLE_AWDL, NULL, &coex, &vid, &cdesc) == -EBUSY);
+  coex.authenticating = false;
+  CHECK(nw_p2p_sta_coex_allows_create(&coex));
+
   /* Cannot create primary STA role via secondary API */
   CHECK(nw_vdev_create_secondary(&table, NW_VDEV_ROLE_STA, NULL, &coex, &vid, &cdesc) == -EINVAL);
 
@@ -413,10 +424,50 @@ static void test_roc_state_machine(void) {
   CHECK(nw_roc_request(&roc, &vdevs, &coex, awdl_vdev, NW_AWDL_SOCIAL_CH_6_MHZ, 32u, wrap_t, &cookie) == 0);
   CHECK(nw_roc_on_foreign_chan(&roc, NW_AWDL_SOCIAL_CH_6_MHZ, wrap_t + 2u) == 0);
   CHECK(nw_roc_next_wait_ms(&roc, wrap_t + 12u) == 22u);
+  CHECK(nw_roc_remaining_dwell_ms(&roc, wrap_t + 12u) == 22u);
+  CHECK(nw_roc_can_tx_offchan_with_margin(&roc, awdl_vdev, NW_AWDL_SOCIAL_CH_6_MHZ, wrap_t + 12u, 20u));
+  CHECK(!nw_roc_can_tx_offchan_with_margin(&roc, awdl_vdev, NW_AWDL_SOCIAL_CH_6_MHZ, wrap_t + 15u, 20u));
   CHECK(nw_roc_tick(&roc, wrap_t + 34u) == UINT32_MAX);
   CHECK(roc.state == NW_ROC_CANCELLING);
   nw_roc_on_scan_complete(&roc, false);
   CHECK(roc.state == NW_ROC_IDLE && hw.last_ended_reason == NW_ROC_END_EXPIRED);
+
+  /* Bug B & C regression: SW watchdog grace lets HW ROC expiry drive completion
+   * without racing cancel, while TX margin strictly gates on remaining HW dwell. */
+  nw_roc_set_sw_timeout_grace(&roc, 150u);
+  uint64_t t_grace = 50000u;
+  unsigned stops_before_grace = hw.stop_calls;
+  CHECK(nw_roc_request(&roc, &vdevs, &coex, awdl_vdev, NW_AWDL_SOCIAL_CH_149_MHZ, 36u, t_grace, &cookie) == 0);
+  CHECK(nw_roc_remaining_dwell_ms(&roc, t_grace) == 0u);
+  CHECK(!nw_roc_can_tx_offchan_with_margin(&roc, awdl_vdev, NW_AWDL_SOCIAL_CH_149_MHZ, t_grace, 20u));
+  CHECK(nw_roc_on_foreign_chan(&roc, NW_AWDL_SOCIAL_CH_149_MHZ, t_grace + 3u) == 0);
+  /* Full remaining dwell (36 ms) and exact boundary (20 ms) allow TX; 19 ms blocks TX. */
+  CHECK(nw_roc_remaining_dwell_ms(&roc, t_grace + 3u) == 36u);
+  CHECK(nw_roc_can_tx_offchan_with_margin(&roc, awdl_vdev, NW_AWDL_SOCIAL_CH_149_MHZ, t_grace + 3u, 20u));
+  CHECK(nw_roc_remaining_dwell_ms(&roc, t_grace + 19u) == 20u);
+  CHECK(nw_roc_can_tx_offchan_with_margin(&roc, awdl_vdev, NW_AWDL_SOCIAL_CH_149_MHZ, t_grace + 19u, 20u));
+  CHECK(nw_roc_remaining_dwell_ms(&roc, t_grace + 20u) == 19u);
+  CHECK(!nw_roc_can_tx_offchan_with_margin(&roc, awdl_vdev, NW_AWDL_SOCIAL_CH_149_MHZ, t_grace + 20u, 20u));
+  /* At HW dwell expiry (t_grace + 39), remaining HW dwell is 0, but SW watchdog stays
+   * ON_CHANNEL (waiting 150 ms grace) so HW expiry drives completion with 0 cancel calls. */
+  CHECK(nw_roc_remaining_dwell_ms(&roc, t_grace + 39u) == 0u);
+  CHECK(nw_roc_tick(&roc, t_grace + 39u) == 150u);
+  CHECK(roc.state == NW_ROC_ON_CHANNEL && hw.stop_calls == stops_before_grace);
+  nw_roc_on_scan_complete(&roc, false);
+  CHECK(roc.state == NW_ROC_IDLE && hw.last_ended_reason == NW_ROC_END_EXPIRED &&
+        hw.stop_calls == stops_before_grace);
+
+  /* If HW hangs past dwell + grace, SW watchdog fires and cancels cleanly. */
+  t_grace += 500u;
+  CHECK(nw_roc_request(&roc, &vdevs, &coex, awdl_vdev, NW_AWDL_SOCIAL_CH_44_MHZ, 36u, t_grace, &cookie) == 0);
+  CHECK(nw_roc_on_foreign_chan(&roc, NW_AWDL_SOCIAL_CH_44_MHZ, t_grace + 2u) == 0);
+  CHECK(nw_roc_tick(&roc, t_grace + 2u + 36u + 149u) == 1u);
+  CHECK(roc.state == NW_ROC_ON_CHANNEL && hw.stop_calls == stops_before_grace);
+  CHECK(nw_roc_tick(&roc, t_grace + 2u + 36u + 150u) == UINT32_MAX);
+  CHECK(roc.state == NW_ROC_CANCELLING && hw.stop_calls == stops_before_grace + 1u);
+  nw_roc_on_scan_complete(&roc, false);
+  CHECK(roc.state == NW_ROC_IDLE && hw.last_ended_reason == NW_ROC_END_EXPIRED);
+  nw_roc_set_sw_timeout_grace(&roc, 0u);
 }
 
 /* ---- Test 4: Apple AWDL Action Frame TX Builder, RX Classifier & Ring Hook ---- */

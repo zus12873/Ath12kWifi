@@ -83,7 +83,7 @@ if r.returncode != 0:
     sys.stderr.write(r.stderr)
     raise SystemExit("FAIL: freestanding compile check of src/nw_awdl_proto.c failed")
 
-# 4. Verify P2P_DEVICE wdev lifecycle matches nl80211_new_interface / start_p2p_device / stop_p2p_device.
+# 4. Verify P2P_DEVICE wdev lifecycle and Bug B/C/D guards in bridge + patched ath12k mac.c.
 bridge_src = (root / "src/nw_awdl_bridge.c").read_text()
 for needle in (
     "cfg80211_init_wdev(wdev);",
@@ -91,10 +91,26 @@ for needle in (
     "rt->p2p_wdev->is_running = true;",
     "rdev->opencount++;",
     "cfg80211_stop_p2p_device(rdev, rt->p2p_wdev);",
+    "nw_awdl_bridge_drain_scan_events",
+    "nw_awdl_bridge_quiesce_p2p_device",
+    "awdl_hw_roc_has_tx_margin",
+    "NW_AWDL_ROC_SW_GRACE_MS",
+    "wiphy_work_flush(&rdev->wiphy, NULL);",
 ):
     if needle not in bridge_src:
-        raise SystemExit(f"FAIL: src/nw_awdl_bridge.c missing required P2P_DEVICE wdev call: {needle}")
-print("PASS: nw_awdl_bridge.c P2P_DEVICE wdev init/register/stop invariant check")
+        raise SystemExit(f"FAIL: src/nw_awdl_bridge.c missing required invariant: {needle}")
+mac_src = (root / "out/ath12k-src/mac.c").read_text()
+fn_finish = mac_src[mac_src.index("void __ath12k_mac_scan_finish("):]
+fn_finish = fn_finish[:fn_finish.index("\n}\n")]
+vdev_q = fn_finish.index("wiphy_work_queue(ar->ah->hw->wiphy, &ar->scan.vdev_clean_wk);")
+roc_exp = fn_finish.index("ieee80211_remain_on_channel_expired(hw);")
+if vdev_q >= roc_exp:
+    raise SystemExit("FAIL: __ath12k_mac_scan_finish must queue vdev_clean_wk before hw_roc_done")
+fn_timeout = mac_src[mac_src.index("static void ath12k_scan_timeout_work("):]
+fn_timeout = fn_timeout[:fn_timeout.index("\n}\n")]
+if "wiphy_work_flush(ath12k_ar_to_hw(ar)->wiphy, &ar->scan.vdev_clean_wk);" not in fn_timeout:
+    raise SystemExit("FAIL: ath12k_scan_timeout_work must flush vdev_clean_wk before unlocking wiphy")
+print("PASS: nw_awdl_bridge.c and patched ath12k mac.c P2P_DEVICE/ROC race & leak invariants check")
 
 (out / "report.json").write_text(json.dumps({
     "passed": True,
