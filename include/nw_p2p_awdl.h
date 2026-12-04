@@ -60,6 +60,7 @@ extern "C" {
 #define NW_IEEE80211_FCTL_FTYPE_MGMT    0x0000u
 #define NW_IEEE80211_FCTL_STYPE_MASK    0x00f0u
 #define NW_IEEE80211_FCTL_STYPE_ACTION  0x00d0u
+#define NW_IEEE80211_FCTL_STYPE_ACTION_NOACK 0x00e0u
 #define NW_IEEE80211_FCTL_PROTECTED     0x4000u
 #define NW_IEEE80211_FC_MGMT_ACTION     0x00d0u
 
@@ -80,6 +81,8 @@ extern "C" {
 
 /* Bounded RX ring capacity (power of two; zero heap allocation inside RX path). */
 #define NW_AWDL_RX_RING_SLOTS           32u
+#define NW_AWDL_RX_DEDUP_SLOTS          8u
+#define NW_AWDL_RX_DEDUP_WINDOW_US      50000ULL
 
 enum nw_vdev_role {
   NW_VDEV_ROLE_NONE = 0,
@@ -336,7 +339,17 @@ struct nw_awdl_rx_stats {
   uint32_t rx_popped;
   uint32_t rx_malformed;
   uint32_t rx_dropped_full;
+  uint32_t rx_dedup_dropped;
   uint32_t rx_ignored;
+};
+
+struct nw_awdl_rx_dedup_entry {
+  bool valid;
+  uint8_t sa[6];
+  uint16_t seq_num;
+  uint8_t subtype;
+  uint32_t phy_tx_time_us;
+  uint64_t rx_ts_us;
 };
 
 typedef void (*nw_awdl_rx_callback)(void *ctx, const struct nw_awdl_rx_meta *meta,
@@ -349,6 +362,8 @@ struct nw_awdl_rx_ring {
   uint32_t count;
   nw_awdl_rx_callback callback;
   void *callback_ctx;
+  uint8_t dedup_next;
+  struct nw_awdl_rx_dedup_entry dedup[NW_AWDL_RX_DEDUP_SLOTS];
   struct nw_awdl_rx_stats stats;
   struct nw_awdl_rx_slot slots[NW_AWDL_RX_RING_SLOTS];
 };
@@ -389,6 +404,7 @@ int nw_awdl_rx_ring_pop(struct nw_awdl_rx_ring *ring, struct nw_awdl_rx_meta *ou
  * mac80211 delivery (always 0 when unbound or disabled). */
 void nw_awdl_rx_hook_bind(struct nw_awdl_rx_ring *ring);
 void nw_awdl_rx_hook_unbind(struct nw_awdl_rx_ring *ring);
+int nw_awdl_is_action_frame(const uint8_t *frame, size_t len);
 int nw_awdl_mgmt_rx_hook(const uint8_t *frame, size_t len, uint32_t freq_mhz,
                          int8_t rssi_dbm, uint64_t rx_ts_us);
 

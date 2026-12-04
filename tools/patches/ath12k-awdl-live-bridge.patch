@@ -79,14 +79,25 @@
  	}
 --- a/dp_rx.c
 +++ b/dp_rx.c
-@@ -1391,6 +1391,17 @@
+@@ -1391,6 +1391,28 @@
  	    !(is_mcbc && rx_status->flag & RX_FLAG_DECRYPTED))
  		rx_status->flag |= RX_FLAG_8023;
  
 +	if (decap == DP_RX_DECAP_TYPE_NATIVE_WIFI ||
 +	    decap == DP_RX_DECAP_TYPE_RAW) {
++		extern int nw_awdl_is_action_frame(const u8 *frame, size_t len);
++		extern int nw_awdl_mgmt_rx_hook(const u8 *frame, size_t len,
++						u32 freq_mhz, s8 rssi_dbm,
++						u64 rx_ts_us);
 +		extern int nw_awdl_data_rx_hook(const u8 *frame, size_t len,
 +						u32 freq_mhz, s8 rssi_dbm);
++		if (nw_awdl_is_action_frame(msdu->data, msdu->len) &&
++		    nw_awdl_mgmt_rx_hook(msdu->data, msdu->len, status->freq,
++					 (s8)status->signal,
++					 ktime_get_ns() / 1000ULL)) {
++			dev_kfree_skb(msdu);
++			return;
++		}
 +		if (nw_awdl_data_rx_hook(msdu->data, msdu->len, status->freq,
 +					 (s8)status->signal)) {
 +			dev_kfree_skb(msdu);
@@ -168,14 +179,14 @@
  	}
  }
  
-+static int ath12k_awdl_rx_filter_cb(void *hw_ctx, int enable)
++static int ath12k_awdl_rx_filter_cb(void *hw_ctx, int mode)
 +{
 +	struct ath12k_base *ab = hw_ctx;
 +	extern int ath12k_dp_rxdma_ring_sel_config_wcn7850_awdl(struct ath12k_base *ab,
-+								bool enable);
++								int mode);
 +	if (!ab || ab->hw_params->rxdma1_enable || !ab->hw_params->rx_mac_buf_ring)
 +		return 0;
-+	return ath12k_dp_rxdma_ring_sel_config_wcn7850_awdl(ab, enable != 0);
++	return ath12k_dp_rxdma_ring_sel_config_wcn7850_awdl(ab, mode);
 +}
 +
  int ath12k_mac_register(struct ath12k_hw_group *ag)
@@ -247,19 +258,23 @@
  
 --- a/wifi7/dp_rx.c
 +++ b/wifi7/dp_rx.c
-@@ -1701,9 +1701,36 @@
+@@ -1701,9 +1701,46 @@
  		}
  		fallthrough;
  	default:
 -		/* TODO: Review other rxdma error code to check if anything is
 -		 * worth reporting to mac80211
 -		 */
-+		/* Unassociated AWDL Data frames (BSSID 00:25:00:FF:94:73) accepted via
++		/* Unassociated AWDL Action/Data frames (BSSID 00:25:00:FF:94:73) accepted via
 +		 * WCN7850 MD/MO RXDMA filters can surface here without an AST peer;
 +		 * deliver valid non-FCS-error AWDL frames directly to the AWDL bridge
 +		 * while keeping drop=true so en0/mac80211 never sees stray traffic. */
 +		{
 +			extern int nw_awdl_bridge_is_active(void);
++			extern int nw_awdl_is_action_frame(const u8 *frame, size_t len);
++			extern int nw_awdl_mgmt_rx_hook(const u8 *frame, size_t len,
++							u32 freq_mhz, s8 rssi_dbm,
++							u64 rx_ts_us);
 +			extern int nw_awdl_is_data_frame(const u8 *frame, size_t len);
 +			extern int nw_awdl_data_rx_hook(const u8 *frame, size_t len,
 +							u32 freq_mhz, s8 rssi_dbm);
@@ -275,7 +290,13 @@
 +					if (rx_info->decap_type == DP_RX_DECAP_TYPE_RAW &&
 +					    flen > FCS_LEN)
 +						flen -= FCS_LEN;
-+					if (nw_awdl_is_data_frame(msdu->data + off, flen)) {
++					if (nw_awdl_is_action_frame(msdu->data + off, flen)) {
++						ath12k_dp_rx_h_ppdu(dp_pdev, rx_info);
++						nw_awdl_mgmt_rx_hook(msdu->data + off, flen,
++								     rx_info->rx_status->freq,
++								     (s8)rx_info->rx_status->signal,
++								     ktime_get_ns() / 1000ULL);
++					} else if (nw_awdl_is_data_frame(msdu->data + off, flen)) {
 +						ath12k_dp_rx_h_ppdu(dp_pdev, rx_info);
 +						nw_awdl_data_rx_hook(msdu->data + off, flen,
 +								     rx_info->rx_status->freq,
@@ -287,11 +308,11 @@
  		drop = true;
  		break;
  	}
-@@ -2107,6 +2134,45 @@
+@@ -2107,6 +2144,53 @@
  	return ret;
  }
  
-+int ath12k_dp_rxdma_ring_sel_config_wcn7850_awdl(struct ath12k_base *ab, bool enable)
++int ath12k_dp_rxdma_ring_sel_config_wcn7850_awdl(struct ath12k_base *ab, int mode)
 +{
 +	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
 +	struct htt_rx_ring_tlv_filter tlv_filter = {};
@@ -300,18 +321,26 @@
 +	u32 hal_rx_desc_sz = ab->hal.hal_desc_sz;
 +	int i;
 +
-+	if (!enable)
++	if (mode <= 0)
 +		return ath12k_dp_rxdma_ring_sel_config_wcn7850(ab);
 +
 +	tlv_filter.rx_filter = HTT_RX_TLV_FLAGS_RXDMA_RING;
++	tlv_filter.pkt_filter_flags1 = HTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
++				       HTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK |
++				       HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
++				       HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK |
++				       HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
++				       HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK;
 +	tlv_filter.pkt_filter_flags2 = HTT_RX_FP_CTRL_PKT_FILTER_TLV_FLAGS2_BAR;
 +	tlv_filter.pkt_filter_flags3 = HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
-+					HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
-+					HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_NULL_DATA |
-+					HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
-+					HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
-+					HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
-+					HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_UCAST;
++				       HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
++				       HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_NULL_DATA;
++	if (mode >= 2) {
++		tlv_filter.pkt_filter_flags3 |= HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
++						HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
++						HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
++						HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_UCAST;
++	}
 +	tlv_filter.offset_valid = true;
 +	tlv_filter.rx_packet_offset = hal_rx_desc_sz;
 +	tlv_filter.rx_header_offset = offsetof(struct hal_rx_desc_wcn7850, pkt_hdr_tlv);

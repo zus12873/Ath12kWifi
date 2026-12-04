@@ -406,6 +406,13 @@ static void test_26c5035r_tlvs_service_params_and_coexistence(void) {
   /* 0x05 Election v1 (23 B) & 0x18 Election v2 (40 B). */
   CHECK(find_tlv(psf, plen, NW_AWDL_TLV_ELECTION, &v, &vl) && vl == 23u);
   CHECK(find_tlv(psf, plen, NW_AWDL_TLV_ELECTION_V2, &v, &vl) && vl == 40u);
+  /* 0x0C DataPathState: exact 26C5035r 13 B layout (flags=0x0b22, 3 B country "CN\0",
+   * social_map=0x0005, 6 B self_mac). */
+  CHECK(find_tlv(psf, plen, NW_AWDL_TLV_DATA_PATH_STATE, &v, &vl) && vl == 13u);
+  CHECK(v[0] == 0x22u && v[1] == 0x0bu);
+  CHECK(v[2] == 'C' && v[3] == 'N' && v[4] == 0u);
+  CHECK(v[5] == 0x05u && v[6] == 0x00u);
+  CHECK(memcmp(v + 7u, self_mac, 6u) == 0);
   /* 0x06 ServiceParams: 9 B value (12 B total TLV) when bitmap=0. */
   CHECK(find_tlv(psf, plen, NW_AWDL_TLV_SERVICE_PARAMS, &v, &vl) && vl == 9u);
 
@@ -525,6 +532,87 @@ static void test_26c5035r_tlvs_service_params_and_coexistence(void) {
   CHECK(nw_awdl_proto_set_service_tlvs(&p, NULL, 0u) == 0);
   CHECK(nw_awdl_proto_build_psf(&p, 2400000ULL, psf, sizeof(psf), &plen) == 0);
   CHECK(!find_tlv(psf, plen, NW_AWDL_TLV_SERVICE_RESPONSE, NULL, NULL));
+
+  /* 5. cd88n: > 512 B (902 B & 1500 B rotating) service TLVs + explicit 0x06 in every frame. */
+  uint8_t big_tlvs[1700];
+  size_t bt = 0u;
+  memcpy(big_tlvs + bt, sp_buf, 44u);
+  bt += 44u;
+  for (uint8_t idx = 0u; idx < 10u; idx++) {
+    /* 10 records x 153 B = 1530 B + 44 B 0x06 = 1574 B > single 1500 B frame (> 512 B old cap) */
+    big_tlvs[bt++] = NW_AWDL_TLV_SERVICE_RESPONSE;
+    big_tlvs[bt++] = 150u; big_tlvs[bt++] = 0u;
+    big_tlvs[bt++] = idx; /* tag byte to identify which records landed in each frame */
+    memset(big_tlvs + bt, (uint8_t)(0x40u + idx), 149u);
+    bt += 149u;
+  }
+  CHECK(bt <= NW_AWDL_MAX_SERVICE_TLVS);
+  CHECK(nw_awdl_proto_set_service_tlvs(&p, big_tlvs, bt) == 0);
+  uint32_t seen_mask = 0u;
+  for (unsigned f = 0u; f < 3u; f++) {
+    CHECK(nw_awdl_proto_build_mif(&p, 2500000ULL + (uint64_t)f * 16000ULL, mif, sizeof(mif), &mlen) == 0);
+    /* Every rotated frame carries exact 1x 0x06 ServiceParams TLV (41 B val) */
+    CHECK(count_tlv(mif, mlen, NW_AWDL_TLV_SERVICE_PARAMS) == 1u);
+    CHECK(find_tlv(mif, mlen, NW_AWDL_TLV_SERVICE_PARAMS, &v, &vl) && vl == 41u);
+    /* Scan all 0x02 ServiceResponse TLVs in this frame */
+    size_t pos = NW_AWDL_MIN_ACTION_FRAME_LEN;
+    while (pos + 3u <= mlen) {
+      uint8_t tt = mif[pos];
+      uint16_t tl = (uint16_t)((uint16_t)mif[pos + 1u] | ((uint16_t)mif[pos + 2u] << 8));
+      pos += 3u;
+      if (tt == NW_AWDL_TLV_SERVICE_RESPONSE && tl == 150u && mif[pos] < 10u) {
+        seen_mask |= (1u << mif[pos]);
+      }
+      pos += tl;
+    }
+  }
+  /* All 10 service records (indices 0..9) must have been transmitted across consecutive MIFs! */
+  CHECK(seen_mask == ((1u << 10u) - 1u));
+
+  /* 6. cd88n: Master chanseq adoption works EVEN when custom_chanseq == true,
+   *    spreads idle slots across quarters (0, 4, 8, 12), and restores custom_chanseq on expiry. */
+  struct nw_awdl_proto slave, master;
+  const uint8_t slave_mac[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x01};
+  const uint8_t master_mac[6] = {0x02, 0x90, 0x80, 0x70, 0x60, 0xff};
+  CHECK(nw_awdl_proto_init(&slave, slave_mac, 1000u) == 0);
+  CHECK(nw_awdl_proto_init(&master, master_mac, 1000u) == 0);
+  nw_awdl_proto_set_country(&slave, "US");
+  nw_awdl_proto_set_country(&master, "CN");
+  nw_awdl_proto_set_enabled(&slave, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  nw_awdl_proto_set_enabled(&master, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  /* Simulate wifip2pd setting US custom_chanseq [6, ..., 44, ..., 149] on slave. */
+  uint16_t us_seq[16];
+  memset(us_seq, 0, sizeof(us_seq));
+  us_seq[0] = 2437u; us_seq[4] = 5220u; us_seq[8] = 5745u;
+  CHECK(nw_awdl_proto_set_chanseq_mhz(&slave, us_seq, 16u) == 0);
+  CHECK(slave.custom_chanseq && slave.idle_chanseq[4] == 44u);
+  /* Master has dense CN chanseq [6, 149, 149, ..., 6, 149, ...] */
+  uint16_t cn_dense[16];
+  for (unsigned i = 0u; i < 16u; i++) cn_dense[i] = (i == 0u || i == 8u) ? 2437u : 5745u;
+  CHECK(nw_awdl_proto_set_chanseq_mhz(&master, cn_dense, 16u) == 0);
+  CHECK(nw_awdl_proto_build_psf(&master, 1100000ULL, peer_frame, sizeof(peer_frame), &peer_flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(peer_frame, peer_flen, 5745u, -45, 1100000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, peer_frame, peer_flen, 1100u) == 0);
+  CHECK(!nw_awdl_proto_is_master(&slave));
+  /* Adopted CN schedule replaces ch 44 with ch 149 and spaces idle slots at 0, 4, 8, 12! */
+  CHECK(slave.idle_chanseq[0] == 6u && slave.idle_chanseq[4] == 149u &&
+        slave.idle_chanseq[8] == 6u && slave.idle_chanseq[12] == 149u);
+  CHECK(slave.peers[0].country_code[0] == 'C' && slave.peers[0].country_code[1] == 'N' &&
+        slave.peers[0].social_channel_map == 0x0005u);
+  /* Inbound TCP SYN from master (SA = master_mac, DA = slave_mac) escalates slave + peer! */
+  uint8_t in_syn[14 + 40 + 20];
+  memset(in_syn, 0, sizeof(in_syn));
+  memcpy(in_syn + 0u, slave_mac, 6u);
+  memcpy(in_syn + 6u, master_mac, 6u);
+  in_syn[12] = 0x86u; in_syn[13] = 0xddu;
+  in_syn[14] = 0x60u; in_syn[14 + 6] = 6u;
+  in_syn[14 + 40 + 2] = (uint8_t)(8770u >> 8); in_syn[14 + 40 + 3] = (uint8_t)(8770u & 0xffu);
+  in_syn[14 + 40 + 13] = 0x02u;
+  CHECK(nw_awdl_proto_note_tx_eth(&slave, in_syn, sizeof(in_syn), 1200u));
+  CHECK(slave.peers[0].escalate_until_ms > 1200u);
+  /* After peer expires, slave restores its configured US schedule cleanly. */
+  CHECK(nw_awdl_proto_expire_peers(&slave, 5000u) == 1u);
+  CHECK(nw_awdl_proto_is_master(&slave) && slave.idle_chanseq[4] == 44u);
 }
 
 int main(void) {

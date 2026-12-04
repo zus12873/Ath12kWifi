@@ -727,17 +727,33 @@ int nw_awdl_prepare_mgmt_tx(const struct nw_vdev_table *vdevs, const struct nw_r
   return 0;
 }
 
+static bool fc_is_mgmt_action(uint16_t fc) {
+  if ((fc & NW_IEEE80211_FCTL_FTYPE_MASK) != NW_IEEE80211_FCTL_FTYPE_MGMT)
+    return false;
+  uint16_t stype = fc & NW_IEEE80211_FCTL_STYPE_MASK;
+  return stype == NW_IEEE80211_FCTL_STYPE_ACTION ||
+         stype == NW_IEEE80211_FCTL_STYPE_ACTION_NOACK;
+}
+
 static bool frame_has_apple_awdl_prefix(const uint8_t *frame, size_t len) {
   if (!frame || len < 29u) return false;
   uint16_t fc = read_le16(frame);
-  if ((fc & NW_IEEE80211_FCTL_FTYPE_MASK) != NW_IEEE80211_FCTL_FTYPE_MGMT ||
-      (fc & NW_IEEE80211_FCTL_STYPE_MASK) != NW_IEEE80211_FCTL_STYPE_ACTION)
+  if (!fc_is_mgmt_action(fc))
     return false;
   return frame[24u] == NW_WLAN_CATEGORY_VENDOR_SPEC &&
          frame[25u] == NW_AWDL_OUI_0 &&
          frame[26u] == NW_AWDL_OUI_1 &&
          frame[27u] == NW_AWDL_OUI_2 &&
          frame[28u] == NW_AWDL_ACTION_TYPE;
+}
+
+int nw_awdl_is_action_frame(const uint8_t *frame, size_t len) {
+  if (!frame || len < NW_AWDL_MIN_ACTION_FRAME_LEN || len > NW_AWDL_MAX_FRAME_LEN)
+    return 0;
+  uint16_t fc = read_le16(frame);
+  if (fc & NW_IEEE80211_FCTL_PROTECTED) return 0;
+  if (!frame_has_apple_awdl_prefix(frame, len)) return 0;
+  return frame[29u] != 0u ? 1 : 0;
 }
 
 enum nw_mgmt_rx_class nw_awdl_classify_rx_frame(const uint8_t *frame, size_t len,
@@ -747,8 +763,7 @@ enum nw_mgmt_rx_class nw_awdl_classify_rx_frame(const uint8_t *frame, size_t len
   if (!frame || len < NW_IEEE80211_HDR_LEN) return NW_MGMT_RX_MALFORMED;
 
   uint16_t fc = read_le16(frame);
-  if ((fc & NW_IEEE80211_FCTL_FTYPE_MASK) != NW_IEEE80211_FCTL_FTYPE_MGMT ||
-      (fc & NW_IEEE80211_FCTL_STYPE_MASK) != NW_IEEE80211_FCTL_STYPE_ACTION)
+  if (!fc_is_mgmt_action(fc))
     return NW_MGMT_RX_OTHER;
 
   /* Management Action frame must carry at least the 1-byte Category field. */
@@ -842,10 +857,36 @@ void nw_awdl_rx_ring_flush(struct nw_awdl_rx_ring *ring) {
   ring->head = 0u;
   ring->tail = 0u;
   ring->count = 0u;
+  ring->dedup_next = 0u;
+  memset(ring->dedup, 0, sizeof(ring->dedup));
 }
 
 uint32_t nw_awdl_rx_ring_count(const struct nw_awdl_rx_ring *ring) {
   return ring ? ring->count : 0u;
+}
+
+static bool awdl_rx_ring_is_dup(struct nw_awdl_rx_ring *ring, const struct nw_awdl_rx_meta *meta) {
+  for (uint8_t i = 0u; i < NW_AWDL_RX_DEDUP_SLOTS; i++) {
+    const struct nw_awdl_rx_dedup_entry *e = &ring->dedup[i];
+    if (!e->valid) continue;
+    if (e->seq_num == meta->seq_num &&
+        e->subtype == meta->awdl_subtype &&
+        e->phy_tx_time_us == meta->phy_tx_time_us &&
+        memcmp(e->sa, meta->sa, 6u) == 0 &&
+        meta->rx_ts_us >= e->rx_ts_us &&
+        (meta->rx_ts_us - e->rx_ts_us) < NW_AWDL_RX_DEDUP_WINDOW_US) {
+      return true;
+    }
+  }
+  struct nw_awdl_rx_dedup_entry *dst = &ring->dedup[ring->dedup_next];
+  dst->valid = true;
+  memcpy(dst->sa, meta->sa, 6u);
+  dst->seq_num = meta->seq_num;
+  dst->subtype = meta->awdl_subtype;
+  dst->phy_tx_time_us = meta->phy_tx_time_us;
+  dst->rx_ts_us = meta->rx_ts_us;
+  ring->dedup_next = (uint8_t)((ring->dedup_next + 1u) % NW_AWDL_RX_DEDUP_SLOTS);
+  return false;
 }
 
 enum nw_mgmt_rx_class nw_awdl_rx_ring_ingest(struct nw_awdl_rx_ring *ring,
@@ -857,8 +898,7 @@ enum nw_mgmt_rx_class nw_awdl_rx_ring_ingest(struct nw_awdl_rx_ring *ring,
   ring->stats.rx_mgmt_total++;
   if (frame && len >= NW_IEEE80211_HDR_LEN) {
     uint16_t fc = read_le16(frame);
-    if ((fc & NW_IEEE80211_FCTL_FTYPE_MASK) == NW_IEEE80211_FCTL_FTYPE_MGMT &&
-        (fc & NW_IEEE80211_FCTL_STYPE_MASK) == NW_IEEE80211_FCTL_STYPE_ACTION) {
+    if (fc_is_mgmt_action(fc)) {
       ring->stats.rx_mgmt_action++;
       if (len >= NW_IEEE80211_HDR_LEN + NW_AWDL_VENDOR_HDR_LEN &&
           frame[24u] == NW_WLAN_CATEGORY_VENDOR_SPEC &&
@@ -878,6 +918,11 @@ enum nw_mgmt_rx_class nw_awdl_rx_ring_ingest(struct nw_awdl_rx_ring *ring,
   }
   if (cls == NW_MGMT_RX_MALFORMED) {
     ring->stats.rx_malformed++;
+    return cls;
+  }
+
+  if (awdl_rx_ring_is_dup(ring, &meta)) {
+    ring->stats.rx_dedup_dropped++;
     return cls;
   }
 

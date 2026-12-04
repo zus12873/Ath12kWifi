@@ -131,10 +131,10 @@ static int mock_cancel_remain_on_channel(struct ieee80211_hw *hw, struct ieee802
   }
   return 0;
 }
-static int mock_awdl_rx_filter(void *ctx, int enable) {
+static int mock_awdl_rx_filter(void *ctx, int mode) {
   (void)ctx;
   awdl_rx_filter_calls++;
-  awdl_rx_filter_state = enable ? 1 : 0;
+  awdl_rx_filter_state = mode;
   return 0;
 }
 static void simulate_hw_roc_expire(void) {
@@ -494,14 +494,14 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
   assert(interfaces == 1 && awdl_rx_filter_state == 0 && hw_roc_starts == 0);
   authorized_fixture();
 
-  /* STA is now UP -> AWDL creates P2P_DEVICE, keeps stock FP-only RXDMA filter while peer_count==0,
-   * starts HW ROC, and coalesces PSF/MIF TX. */
+  /* STA is now UP -> AWDL creates P2P_DEVICE, sets 3-mode RXDMA filter to mode 1
+   * (ACTION/ACTION_NOACK mgmt only, zero MD/MO data), starts HW ROC, and coalesces PSF/MIF TX. */
   nw_mainline_run();
-  assert(interfaces == 2 && awdl_rx_filter_state == 0 && hw_roc_starts == 1);
+  assert(interfaces == 2 && awdl_rx_filter_state == 1 && hw_roc_starts == 1);
   assert(hw_roc_last_duration >= 36u && hw_roc_min_duration >= 36u);
   assert(p2p_roc.state == NW_ROC_ON_CHANNEL && warn_count == 0);
 
-  /* Peer discovery (peer_count 0 -> 1) enables promiscuous MD/MO RXDMA data filter cleanly. */
+  /* Peer discovery (peer_count 0 -> 1) promotes RXDMA filter from mode 1 to mode 2 (+ MD/MO data). */
   const u8 peer_mac_bcd[6] = {0x02, 0x33, 0x44, 0x55, 0x66, 0x77};
   const u8 bcast_bcd[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
   u8 psf_body_bcd[16] = {0x7fu, 0x00u, 0x17u, 0xf2u, 0x08u, 0x10u, NW_AWDL_SUBTYPE_PSF, 0};
@@ -512,7 +512,7 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
                                        sizeof(psf_dot11_bcd), &psf_len_bcd) == 0);
   assert(nw_awdl_mgmt_rx_hook(psf_dot11_bcd, psf_len_bcd, 5180u, -45, 50000ULL) == 1);
   nw_mainline_run();
-  assert(awdl_rx_filter_state == 1);
+  assert(awdl_rx_filter_state == 2);
 
   /* Bug C: AWDL data TX with >= 20 ms remaining coalesces onto active ROC (no secondary 10 ms ROC). */
   uint8_t eth_ip6[60];
@@ -584,9 +584,9 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
   assert(hw_roc_cancels == cancels_before + 1u);
   assert(interfaces == 1 && awdl_rx_filter_state == 0 && p2p_roc.state == NW_ROC_IDLE && warn_count == 0);
 
-  /* Once STA is idle again, AWDL automatically re-creates p2p_wdev and resumes ROC. */
+  /* Once STA is idle again, AWDL automatically re-creates p2p_wdev and resumes ROC (peer still live -> mode 2). */
   nw_mainline_run();
-  assert(interfaces == 2 && awdl_rx_filter_state == 1 && hw_roc_starts == 4 && p2p_roc.state == NW_ROC_ON_CHANNEL);
+  assert(interfaces == 2 && awdl_rx_filter_state == 2 && hw_roc_starts == 4 && p2p_roc.state == NW_ROC_ON_CHANNEL);
 
   /* Bug D (3): Wi-Fi OFF (nw_wifi_power(0)) tears down p2p_wdev BEFORE dev_close(primary) so
    * local->open_count drops to 0, ops.stop() runs, RX filter resets, and interfaces drops to 0. */
@@ -602,7 +602,7 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
   nw_mainline_run();
   assert(starts == starts_before + 1u && interfaces == 1);
   nw_mainline_run();
-  assert(interfaces == 2 && awdl_rx_filter_state == 1 && warn_count == 0);
+  assert(interfaces == 2 && awdl_rx_filter_state == 2 && warn_count == 0);
 
   /* Clean AWDL disable + control detach leaves zero leaks and balanced start/stop. */
   assert(!nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL));
@@ -884,6 +884,107 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   nw_awdl_bridge_register_rx_filter(NULL, NULL);
   assert(interfaces == interfaces_before && p2p_roc.state == NW_ROC_IDLE && warn_count == 0);
 }
+static void awdl_cd88n_airdrop_discovery_regression(struct net_device *dev) {
+  (void)dev;
+  unsigned interfaces_before = interfaces;
+  nw_awdl_bridge_register_rx_filter(mock_awdl_rx_filter, NULL);
+  hw_roc_starts = hw_roc_cancels = hw_roc_last_duration = hw_roc_min_duration = 0;
+  hw_roc_running = false; hw_roc_freq = 0;
+  awdl_rx_filter_state = 0;
+  warn_count = 0;
+
+  /* 1. Reproduce exact cd88m-on Bug #1: STA en0 connected on 5220 MHz (ch 44),
+   *    AWDL idle_chanseq = [6, 0, 0, 0, 44, 0, 0, 0, 149, 0, ...].
+   *    Also test early-TX staging during pre-runtime enable (zero Oerrs)! */
+  authorized_fixture();
+  lx_shared_spin_lock(&boundary_lock);
+  status.freq_mhz = 5220u;
+  lx_shared_spin_unlock(&boundary_lock);
+
+  uint16_t us_seq[16];
+  memset(us_seq, 0, sizeof(us_seq));
+  us_seq[0] = 2437u; us_seq[4] = 5220u; us_seq[8] = 5745u;
+  assert(nw_wifi_awdl_set_chanseq(us_seq, 16u) == 0);
+  assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, NULL) == 0);
+
+  /* Queue an early IPv6 frame BEFORE worker creates g_awdl_rt -> must stage cleanly (rc=0)! */
+  u8 early_eth[60];
+  memset(early_eth, 0, sizeof(early_eth));
+  early_eth[0] = 0x33; early_eth[1] = 0x33; early_eth[12] = 0x86; early_eth[13] = 0xdd;
+  early_eth[14] = 0x60;
+  assert(nw_wifi_awdl_tx(early_eth, sizeof(early_eth)) == 0);
+
+  /* Step once to allocate runtime and drain early TX, then expire any escalation window. */
+  nw_mainline_run();
+  struct nw_wifi_awdl_status st;
+  nw_wifi_awdl_status_get(&st);
+  assert(st.enabled == 1u && st.self_metric == 50u && awdl_rx_filter_state == 1);
+  if (hw_roc_running) simulate_hw_roc_expire();
+  ticks += 3000u;
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+
+  /* Run across 20 superframes (5120 ms) in idle discovery with en0 on 5220 MHz:
+   * both ch 6 (2437 MHz) and ch 149 (5745 MHz) MUST keep rotating without wedging on ch 44! */
+  unsigned seen_2437 = 0u, seen_5220 = 0u, seen_5745 = 0u;
+  for (unsigned step = 0u; step < 320u; step++) {
+    ticks += 16u;
+    if (hw_roc_running && (step % 4u) == 3u) simulate_hw_roc_expire();
+    unsigned prev_starts = hw_roc_starts;
+    nw_mainline_run();
+    if (hw_roc_starts > prev_starts) {
+      if (hw_roc_freq == 2437u) seen_2437++;
+      else if (hw_roc_freq == 5220u) seen_5220++;
+      else if (hw_roc_freq == 5745u) seen_5745++;
+    }
+  }
+  assert(seen_2437 >= 5u && seen_5745 >= 5u && seen_5220 >= 5u);
+
+  /* 2. Real Apple peer (metric 60 > 50, CN chanseq [6, 149]) wins Master Election,
+   *    promotes RXDMA filter 1 -> 2, and slave continues sending MIFs! */
+  struct nw_awdl_proto apple_peer;
+  const u8 apple_mac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01};
+  assert(nw_awdl_proto_init(&apple_peer, apple_mac, ticks) == 0);
+  nw_awdl_proto_set_country(&apple_peer, "CN");
+  nw_awdl_proto_set_enabled(&apple_peer, true, NW_AWDL_OPER_MODE_AUTO, ticks);
+  u8 peer_psf[NW_AWDL_MAX_FRAME_LEN];
+  size_t peer_psf_len = 0u;
+  assert(nw_awdl_proto_build_psf(&apple_peer, ticks * 1000ULL, peer_psf, sizeof(peer_psf), &peer_psf_len) == 0);
+  /* Deliver as 0x00e0 (ACTION_NO_ACK) + duplicate 1 ms later -> ingested once! */
+  peer_psf[0] = 0xe0u;
+  assert(nw_awdl_mgmt_rx_hook(peer_psf, peer_psf_len, 5745u, -45, ticks * 1000ULL) == 1);
+  assert(nw_awdl_mgmt_rx_hook(peer_psf, peer_psf_len, 5745u, -45, ticks * 1000ULL + 500ULL) == 1);
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  nw_wifi_awdl_status_get(&st);
+  assert(st.peer_count == 1u && st.is_master == 0u && awdl_rx_filter_state == 2);
+  assert(st.rx_psf == 1u);
+  /* Slave MIF continues transmitting every 48 ms even while !is_master! */
+  u32 mif_before = st.tx_mif;
+  for (unsigned s = 0u; s < 16u; s++) {
+    ticks += 16u;
+    if (hw_roc_running && (s % 3u) == 2u) simulate_hw_roc_expire();
+    nw_mainline_run();
+  }
+  nw_wifi_awdl_status_get(&st);
+  assert(st.tx_mif > mif_before);
+
+  /* Peer expiry drops RXDMA filter back 2 -> 1 cleanly. */
+  ticks += 3500u;
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  nw_wifi_awdl_status_get(&st);
+  assert(st.peer_count == 0u && st.is_master == 1u && awdl_rx_filter_state == 1);
+
+  /* Clean teardown drops RXDMA filter 1 -> 0 with zero leaks. */
+  assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
+  nw_mainline_run();
+  nw_wifi_disconnect();
+  nw_mainline_run();
+  nw_awdl_bridge_register_rx_filter(NULL, NULL);
+  assert(interfaces == interfaces_before && awdl_rx_filter_state == 0 && p2p_roc.state == NW_ROC_IDLE && warn_count == 0);
+}
 int main(void) {
   lx_plat = &platform; lx_root_init();
   fail_allocation = true; assert(nw_mainline_init() == -ENOMEM); nw_mainline_shutdown();
@@ -907,19 +1008,32 @@ int main(void) {
   expected_hw->wiphy->iface_combinations = &iface_comb;
   expected_hw->wiphy->n_iface_combinations = 1;
   expected_hw->wiphy->max_remain_on_channel_duration = 5000;
+  static struct ieee80211_channel channels_2g[] = {
+    { .band = NL80211_BAND_2GHZ, .center_freq = 2437, .hw_value = 6, .max_power = 20 },
+  };
   static struct ieee80211_channel channels[] = {
     { .band = NL80211_BAND_5GHZ, .center_freq = 5180, .hw_value = 36, .max_power = 20 },
     { .band = NL80211_BAND_5GHZ, .center_freq = 5220, .hw_value = 44, .max_power = 20 },
+    { .band = NL80211_BAND_5GHZ, .center_freq = 5745, .hw_value = 149, .max_power = 20 },
+  };
+  static struct ieee80211_rate rates_2g[] = {
+    { .bitrate = 10, .hw_value = 0 }, { .bitrate = 20, .hw_value = 1 },
+    { .bitrate = 55, .hw_value = 2 }, { .bitrate = 110, .hw_value = 3 },
+    { .bitrate = 60, .hw_value = 4 }, { .bitrate = 120, .hw_value = 5 },
+    { .bitrate = 240, .hw_value = 6 },
   };
   static struct ieee80211_rate rates[] = {{ .bitrate = 60, .hw_value = 0 }, { .bitrate = 120, .hw_value = 1 }, { .bitrate = 240, .hw_value = 2 }};
+  static struct ieee80211_supported_band band_2g = { .band = NL80211_BAND_2GHZ, .channels = channels_2g,
+    .n_channels = ARRAY_SIZE(channels_2g), .bitrates = rates_2g, .n_bitrates = ARRAY_SIZE(rates_2g) };
   static struct ieee80211_supported_band band = { .band = NL80211_BAND_5GHZ, .channels = channels,
     .n_channels = ARRAY_SIZE(channels), .bitrates = rates, .n_bitrates = ARRAY_SIZE(rates) };
+  expected_hw->wiphy->bands[NL80211_BAND_2GHZ] = &band_2g;
   expected_hw->wiphy->bands[NL80211_BAND_5GHZ] = &band;
   u8 address[] = {2,1,2,3,4,5}; SET_IEEE80211_PERM_ADDR(expected_hw, address);
   assert(!ieee80211_register_hw(expected_hw));
   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }
   struct net_device *dev = nw_cfg80211_primary(); assert(dev && ready_count == 1 && nw_wifi_stats.stage == 4);
-  struct nw_wifi_status state; nw_wifi_status_get(&state); assert(state.channels == ARRAY_SIZE(channels) && !memcmp(state.mac, address, 6));
+  struct nw_wifi_status state; nw_wifi_status_get(&state); assert(state.channels == ARRAY_SIZE(channels) + ARRAY_SIZE(channels_2g) && !memcmp(state.mac, address, 6));
   rtnl_lock(); assert(!dev_open(dev, NULL)); rtnl_unlock();
   assert(starts == 1 && interfaces == 1);
   assert(!nw_cfg80211_set_power(0)); assert(!netif_running(dev) && !interfaces && stops == 1);
@@ -930,6 +1044,7 @@ int main(void) {
   p2p_mainline_coex_and_preemption();
   awdl_live_bridge_bugs_bcd_regression(dev);
   awdl_cd88l_fixes_regression(dev);
+  awdl_cd88n_airdrop_discovery_regression(dev);
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
   lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }

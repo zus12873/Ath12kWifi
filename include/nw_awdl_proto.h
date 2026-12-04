@@ -72,7 +72,7 @@ extern "C" {
 #define NW_AWDL_SERVICE_PARAMS_MIN_VAL_LEN  9u   /* 3 rsv + 2 sui + 4 bitmap (12 B total TLV) */
 #define NW_AWDL_SERVICE_PARAMS_MAX_VAL_LEN  41u  /* 9 + 32 value bytes (44 B total TLV) */
 #define NW_AWDL_SERVICE_PARAMS_MAX_TLV_LEN  44u
-#define NW_AWDL_MAX_SERVICE_TLVS            512u
+#define NW_AWDL_MAX_SERVICE_TLVS            2048u
 
 /* AWDL operating modes (matching Apple80211 oper_mode conventions) */
 #define NW_AWDL_OPER_MODE_OFF            0u
@@ -125,6 +125,8 @@ struct nw_awdl_peer {
   uint16_t aw_seq;
   uint16_t service_sui;
   uint32_t service_bitmap;
+  uint16_t social_channel_map;
+  char country_code[2];
   uint8_t chanseq[NW_AWDL_CHANSEQ_LEN];
   bool has_chanseq;
   bool has_election;
@@ -166,8 +168,11 @@ struct nw_awdl_proto {
   /* 16-slot channel sequence (IEEE channel numbers; 0 = off/STA home). */
   uint8_t idle_chanseq[NW_AWDL_CHANSEQ_LEN];
   uint8_t active_chanseq[NW_AWDL_CHANSEQ_LEN];
+  uint8_t configured_idle_chanseq[NW_AWDL_CHANSEQ_LEN];
+  uint8_t configured_active_chanseq[NW_AWDL_CHANSEQ_LEN];
   bool custom_chanseq;
   uint32_t preferred_5g_freq_mhz;
+  uint32_t configured_5g_freq_mhz;
   uint32_t current_slot_freq_mhz;
   uint64_t aw_epoch_us;
   uint64_t last_psf_ms;
@@ -179,6 +184,7 @@ struct nw_awdl_proto {
   uint8_t peer_count;
   uint16_t service_sui;
   uint16_t service_tlv_len;
+  uint16_t service_tlv_cursor;
   uint8_t service_tlvs[NW_AWDL_MAX_SERVICE_TLVS];
   struct nw_awdl_proto_stats stats;
 };

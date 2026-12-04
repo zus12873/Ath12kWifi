@@ -748,6 +748,32 @@ static void test_awdl_action_tx_rx(void) {
   CHECK(nw_awdl_wrap_raw_action_frame(peer_mac, cdesc.mac, NULL, 0x001u,
                                       raw_body, 15u,
                                       wrapped, sizeof(wrapped), &wlen) == -EINVAL);
+
+  /* cd88n: 0x00e0 (ACTION_NO_ACK) acceptance, nw_awdl_is_action_frame(), and WMI/RXDMA dedup */
+  uint8_t noack[NW_AWDL_MAX_FRAME_LEN];
+  memcpy(noack, frame, psf_len);
+  noack[0] = 0xe0u; /* IEEE80211_STYPE_ACTION_NOACK */
+  noack[22] = 0x70u; noack[23] = 0x05u; /* seq = 0x057 */
+  CHECK(nw_awdl_is_action_frame(frame, psf_len) == 1);
+  CHECK(nw_awdl_is_action_frame(noack, psf_len) == 1);
+  noack[1] |= 0x40u; /* protected -> not valid AWDL action */
+  CHECK(nw_awdl_is_action_frame(noack, psf_len) == 0);
+  noack[1] &= ~0x40u;
+  CHECK(nw_awdl_classify_rx_frame(noack, psf_len, 5745u, -44, 500000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(meta.seq_num == 0x057u);
+  nw_awdl_rx_ring_flush(&ring);
+  nw_awdl_rx_hook_bind(&ring);
+  uint32_t dedup0 = ring.stats.rx_dedup_dropped;
+  CHECK(nw_awdl_mgmt_rx_hook(noack, psf_len, 5745u, -44, 500000ULL) == 1);
+  CHECK(nw_awdl_rx_ring_count(&ring) == 1u);
+  /* Exact duplicate delivered 1 ms later (WMI + RXDMA dual delivery) is consumed but NOT enqueued twice */
+  CHECK(nw_awdl_mgmt_rx_hook(noack, psf_len, 5745u, -44, 501000ULL) == 1);
+  CHECK(nw_awdl_rx_ring_count(&ring) == 1u && ring.stats.rx_dedup_dropped == dedup0 + 1u);
+  /* Same frame after > 50 ms dedup window IS accepted again */
+  CHECK(nw_awdl_mgmt_rx_hook(noack, psf_len, 5745u, -44, 560000ULL) == 1);
+  CHECK(nw_awdl_rx_ring_count(&ring) == 2u);
+  nw_awdl_rx_ring_flush(&ring);
+  nw_awdl_rx_hook_unbind(&ring);
 }
 
 int main(void) {

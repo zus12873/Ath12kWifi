@@ -299,6 +299,9 @@ int nw_awdl_proto_set_chanseq_mhz(struct nw_awdl_proto *proto, const uint16_t *f
     proto->active_chanseq[10] = ch5;
     proto->active_chanseq[11] = ch5;
   }
+  memcpy(proto->configured_idle_chanseq, proto->idle_chanseq, sizeof(proto->configured_idle_chanseq));
+  memcpy(proto->configured_active_chanseq, proto->active_chanseq, sizeof(proto->configured_active_chanseq));
+  proto->configured_5g_freq_mhz = proto->preferred_5g_freq_mhz;
   proto->custom_chanseq = true;
   return 0;
 }
@@ -315,8 +318,9 @@ int nw_awdl_proto_set_service_tlvs(struct nw_awdl_proto *proto, const uint8_t *t
     memcpy(proto->service_tlvs, tlvs, len);
   }
   proto->service_tlv_len = (uint16_t)len;
-  if (changed) {
-    proto->service_sui++;
+  if (changed || len == 0u) {
+    proto->service_tlv_cursor = 0u;
+    if (changed) proto->service_sui++;
   }
   return 0;
 }
@@ -495,6 +499,7 @@ bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, 
       proto->escalate_until_ms = until;
     }
     struct nw_awdl_peer *peer = find_peer(proto, eth);
+    if (!peer) peer = find_peer(proto, eth + 6u);
     if (peer) {
       peer->escalate_until_ms = until;
     }
@@ -626,6 +631,18 @@ static void parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size
         }
         break;
       }
+      case NW_AWDL_TLV_DATA_PATH_STATE: {
+        /* 26C5035r parseAwdlDataPathTLVAndTakeAction mandatory 7 B prefix:
+         * flags(2), country_code(3), social_channel_map(2). */
+        if (l >= 7u) {
+          if (v[2] >= 'A' && v[2] <= 'Z' && v[3] >= 'A' && v[3] <= 'Z') {
+            peer->country_code[0] = (char)v[2];
+            peer->country_code[1] = (char)v[3];
+          }
+          peer->social_channel_map = get_le16(v + 5u);
+        }
+        break;
+      }
       case NW_AWDL_TLV_VERSION: {
         if (l >= 2u) {
           peer->version = v[0];
@@ -700,9 +717,11 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
       proto->stats.resync_suppressed++;
     }
 
-    /* Adopt master's supported channel sequence when synced to an Apple peer
-     * (keeping >= 4 free slots out of 16 so primary STA en0 is never starved). */
-    if (best_peer->has_chanseq && !proto->custom_chanseq) {
+    /* Always adopt an elected Apple Master's supported channel sequence even when
+     * wifip2pd configured a local default SYNC_CHANSEQ (keep >= 4 free slots out
+     * of 16 so primary STA en0 is never starved, and spread idle slots across the
+     * superframe instead of clumping on slots 0..3). */
+    if (best_peer->has_chanseq) {
       uint8_t adopted_active[NW_AWDL_CHANSEQ_LEN];
       uint8_t adopted_idle[NW_AWDL_CHANSEQ_LEN];
       memset(adopted_active, 0, sizeof(adopted_active));
@@ -719,8 +738,22 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
           adopted_active[i] = ch;
           active_used++;
         }
-        if ((i == 0u || i == 4u || i == 8u || i == 12u || nw_awdl_is_social_channel(freq)) &&
-            idle_used < 4u) {
+      }
+      /* First pass for idle: sample spaced quarter-superframe slots (0, 4, 8, 12). */
+      for (size_t q = 0; q < NW_AWDL_CHANSEQ_LEN && idle_used < 4u; q += 4u) {
+        uint8_t ch = best_peer->chanseq[q];
+        uint32_t freq = ch ? nw_awdl_chan_to_freq(ch) : 0u;
+        if (freq != 0u && nw_awdl_is_supported_channel(freq)) {
+          adopted_idle[q] = ch;
+          idle_used++;
+        }
+      }
+      /* Second pass: fill any missing social channel or remaining slots up to 4. */
+      for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN && idle_used < 4u; ++i) {
+        if (adopted_idle[i] != 0u) continue;
+        uint8_t ch = best_peer->chanseq[i];
+        uint32_t freq = ch ? nw_awdl_chan_to_freq(ch) : 0u;
+        if (freq != 0u && nw_awdl_is_supported_channel(freq) && nw_awdl_is_social_channel(freq)) {
           adopted_idle[i] = ch;
           idle_used++;
         }
@@ -735,9 +768,17 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
         }
       }
     }
-  } else if (parent_changed && !proto->custom_chanseq) {
-    /* Reverted to self-master: restore country-appropriate social schedule. */
-    reset_default_schedules(proto);
+  } else if (parent_changed) {
+    /* Reverted to self-master: restore configured or country-default schedule. */
+    if (proto->custom_chanseq) {
+      memcpy(proto->idle_chanseq, proto->configured_idle_chanseq, sizeof(proto->idle_chanseq));
+      memcpy(proto->active_chanseq, proto->configured_active_chanseq, sizeof(proto->active_chanseq));
+      if (proto->configured_5g_freq_mhz != 0u) {
+        proto->preferred_5g_freq_mhz = proto->configured_5g_freq_mhz;
+      }
+    } else {
+      reset_default_schedules(proto);
+    }
   }
 }
 
@@ -804,15 +845,20 @@ static int append_tlv(uint8_t *buf, size_t cap, size_t *pos, uint8_t type, const
   return 0;
 }
 
-static bool tlvs_contain_type(const uint8_t *tlvs, size_t len, uint8_t target_type) {
+static bool tlvs_find_type(const uint8_t *tlvs, size_t len, uint8_t target_type,
+                           const uint8_t **out_rec, size_t *out_rec_len) {
   size_t pos = 0u;
   while (pos + NW_AWDL_TLV_HDR_LEN <= len) {
     uint8_t t = tlvs[pos];
     uint16_t l = get_le16(tlvs + pos + 1u);
-    pos += NW_AWDL_TLV_HDR_LEN;
-    if (l > len - pos) break;
-    if (t == target_type) return true;
-    pos += l;
+    size_t rlen = NW_AWDL_TLV_HDR_LEN + (size_t)l;
+    if (rlen > len - pos) break;
+    if (t == target_type) {
+      if (out_rec) *out_rec = tlvs + pos;
+      if (out_rec_len) *out_rec_len = rlen;
+      return true;
+    }
+    pos += rlen;
   }
   return false;
 }
@@ -900,21 +946,37 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   put_le32(el2 + 28u, proto->election.self_counter);
   if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ELECTION_V2, el2, sizeof(el2)) != 0) return -1;
 
-  /* 5. Data Path State TLV (0x0C, 12 bytes) */
-  uint8_t dp[12];
+  /* 5. Data Path State TLV (0x0C, 13 bytes: 2 B flags + 3 B country + 2 B social map + 6 B AWDL addr;
+   *    verified against 26C5035r IO80211AWDLPeer::parseAwdlDataPathTLVAndTakeAction). */
+  uint8_t dp[13];
   memset(dp, 0, sizeof(dp));
-  put_le16(dp + 0u, 0x0007u); /* country + social map + AWDL addr present */
+  /* 0x0800 data-path | 0x0200 AirDrop | 0x0100 UMA | 0x0020 unicast | 0x0002 AWDL addr present
+   * (bit 0 infra_info=0, bit 2=0, bit 12=0, bit 15=0 -> exact value length = 7 + 6 = 13 B). */
+  put_le16(dp + 0u, 0x0b22u);
   dp[2] = (uint8_t)proto->country_code[0];
   dp[3] = (uint8_t)proto->country_code[1];
-  uint16_t social_map = is_country_ch44_primary_only(proto->country_code) ? 0x0003u : 0x0007u;
-  put_le16(dp + 4u, social_map); /* bit0=ch6, bit1=ch44, bit2=ch149 */
-  memcpy(dp + 6u, proto->self_mac, 6u);
+  dp[4] = 0u;
+  uint16_t social_map = is_country_cn(proto->country_code) ? 0x0005u
+                      : (is_country_ch44_primary_only(proto->country_code) ? 0x0003u : 0x0007u);
+  put_le16(dp + 5u, social_map); /* bit0=ch6, bit1=ch44, bit2=ch149 */
+  memcpy(dp + 7u, proto->self_mac, 6u);
   if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_DATA_PATH_STATE, dp, sizeof(dp)) != 0) return -1;
 
-  /* 6. Service Parameters TLV (0x06, Apple 9..41 B value layout per buildServiceParamTlv) */
-  bool caller_has_sp = proto->service_tlv_len > 0u &&
-                       tlvs_contain_type(proto->service_tlvs, proto->service_tlv_len, NW_AWDL_TLV_SERVICE_PARAMS);
-  if (!caller_has_sp) {
+  /* 6. Service Parameters TLV (0x06, Apple 9..41 B value layout per buildServiceParamTlv).
+   *    Always emit caller's explicit 0x06 (carrying wifip2pd SUI + service hash bitmap) here
+   *    so it appears in every PSF/MIF even if 0x01/0x02 service TLVs span multiple frames. */
+  const uint8_t *caller_sp = NULL;
+  size_t caller_sp_len = 0u;
+  if (proto->service_tlv_len > 0u &&
+      tlvs_find_type(proto->service_tlvs, proto->service_tlv_len, NW_AWDL_TLV_SERVICE_PARAMS,
+                     &caller_sp, &caller_sp_len)) {
+    if (caller_sp_len <= tlv_cap - tlen) {
+      memcpy(tlvs + tlen, caller_sp, caller_sp_len);
+      tlen += caller_sp_len;
+    } else {
+      return -1;
+    }
+  } else {
     size_t sp_len = 0u;
     if (nw_awdl_build_service_params_tlv(proto->service_sui, 0u, NULL,
                                          tlvs + tlen, tlv_cap - tlen, &sp_len) != 0)
@@ -937,11 +999,46 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   uint8_t ver[2] = {NW_AWDL_VERSION_1_0, NW_AWDL_DEVCLASS_MACOS};
   if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_VERSION, ver, sizeof(ver)) != 0) return -1;
 
-  /* 9. Caller-supplied DNS-SD / Service TLVs (0x01/0x02/0x06) */
+  /* 9. Caller-supplied DNS-SD / Service TLVs (0x01/0x02; 0x06 already emitted in step 6).
+   *    Pack TLV-by-TLV up to tlv_cap with a rotating cursor so oversized sets never drop all TLVs. */
   if (proto->service_tlv_len > 0u) {
-    if (proto->service_tlv_len <= tlv_cap - tlen) {
-      memcpy(tlvs + tlen, proto->service_tlvs, proto->service_tlv_len);
-      tlen += proto->service_tlv_len;
+    size_t slen = proto->service_tlv_len;
+    size_t start = proto->service_tlv_cursor;
+    if (start >= slen) start = 0u;
+    size_t pos = start;
+    bool packed_any = false;
+    bool wrapped = false;
+    while (pos + NW_AWDL_TLV_HDR_LEN <= slen) {
+      uint8_t tt = proto->service_tlvs[pos];
+      uint16_t tl = get_le16(proto->service_tlvs + pos + 1u);
+      size_t rlen = NW_AWDL_TLV_HDR_LEN + (size_t)tl;
+      if (rlen > slen - pos) {
+        pos = slen;
+        break;
+      }
+      if (tt == NW_AWDL_TLV_SERVICE_PARAMS) {
+        pos += rlen;
+        continue;
+      }
+      if (rlen <= tlv_cap - tlen) {
+        memcpy(tlvs + tlen, proto->service_tlvs + pos, rlen);
+        tlen += rlen;
+        packed_any = true;
+        pos += rlen;
+      } else {
+        if (!packed_any && start != 0u && !wrapped) {
+          pos = 0u;
+          start = 0u;
+          wrapped = true;
+          continue;
+        }
+        break;
+      }
+    }
+    if (pos >= slen) {
+      proto->service_tlv_cursor = 0u;
+    } else {
+      proto->service_tlv_cursor = (uint16_t)pos;
     }
   }
 

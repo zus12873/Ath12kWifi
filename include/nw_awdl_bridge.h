@@ -20,10 +20,11 @@ unsigned nw_awdl_bridge_next_wait_ms(unsigned maximum);
 int nw_awdl_bridge_pending(void);
 void nw_awdl_bridge_shutdown(void);
 
-/* Optional hardware RXDMA filter callback registered by ath12k (WCN7850) so
- * unassociated AWDL Data frames (BSSID 00:25:00:FF:94:73) are received while
- * AWDL is active and stock FP-only filtering is restored when AWDL stops. */
-typedef int (*nw_awdl_hw_rx_filter_fn)(void *hw_ctx, int enable);
+/* Optional hardware RXDMA filter callback registered by ath12k (WCN7850):
+ *   mode 0: restore stock FP-only RXDMA filter (AWDL off / quiesced)
+ *   mode 1: stock FP data + FP/MD/MO ACTION & ACTION_NOACK management frames
+ *   mode 2: mode 1 + MD/MO unassociated AWDL Data frames (peer_count > 0) */
+typedef int (*nw_awdl_hw_rx_filter_fn)(void *hw_ctx, int mode);
 void nw_awdl_bridge_register_rx_filter(nw_awdl_hw_rx_filter_fn fn, void *hw_ctx);
 void nw_awdl_bridge_notify_country(const char cc[2]);
 

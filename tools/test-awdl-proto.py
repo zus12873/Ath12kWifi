@@ -103,7 +103,10 @@ for needle in (
     "rt->tx_kick = false;",
     "g_awdl_cfg.sleep_quiesced = false;",
     "void nw_awdl_mgmt_tx_compl_hook(",
-    "awdl_hw_set_rx_filter(rt, peer_count > 0u);",
+    "awdl_hw_set_rx_filter(rt, want_rx_mode);",
+    "awdl_idle_unique_offchan_count(",
+    "NW_AWDL_BRIDGE_SELF_METRIC",
+    "NW_AWDL_SLAVE_MIF_PERIOD_MS",
 ):
     if needle not in bridge_src:
         raise SystemExit(f"FAIL: src/nw_awdl_bridge.c missing required invariant: {needle}")
@@ -135,7 +138,15 @@ if "!rcu_access_pointer(ahvif->link[link_id])" not in hw_src:
 wmi_src = (root / "out/ath12k-src/wmi.c").read_text()
 if "nw_awdl_mgmt_tx_compl_hook(status);" not in wmi_src:
     raise SystemExit("FAIL: wmi.c missing nw_awdl_mgmt_tx_compl_hook in wmi_process_mgmt_tx_comp")
-print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c cd88m invariants check")
+dp_rx_src = (root / "out/ath12k-src/dp_rx.c").read_text()
+if "nw_awdl_is_action_frame(" not in dp_rx_src:
+    raise SystemExit("FAIL: dp_rx.c missing nw_awdl_is_action_frame Action RXDMA capture")
+w7_dp_rx_src = (root / "out/ath12k-src/wifi7/dp_rx.c").read_text()
+if "HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK" not in w7_dp_rx_src:
+    raise SystemExit("FAIL: wifi7/dp_rx.c missing ACTION_NOACK RXDMA filter")
+if "nw_awdl_is_action_frame(" not in w7_dp_rx_src:
+    raise SystemExit("FAIL: wifi7/dp_rx.c missing nw_awdl_is_action_frame RXDMA err capture")
+print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c/dp_rx.c cd88n invariants check")
 
 (out / "report.json").write_text(json.dumps({
     "passed": True,
