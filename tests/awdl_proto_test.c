@@ -113,42 +113,57 @@ static void test_schedule_escalation_and_ch6_coex(void) {
   CHECK(nw_awdl_proto_init(&p, self_mac, 0u) == 0);
   nw_awdl_proto_set_enabled(&p, true, NW_AWDL_OPER_MODE_AUTO, 0u);
 
-  /* World / unset ("XX") default schedule discovers Apple peers across ch 6,
-   * ch 149, and ch 44 even before router association. */
+  /* World / unset ("XX") default schedule aligns to Apple slot positions
+   * (slot 0=44, slot 2=149, slot 8=6, slot 10=149) so Apple CN Low Power /
+   * Discovery AND Apple US/EU Discovery immediately have overlap slots. */
   CHECK(p.country_code[0] == 'X' && p.country_code[1] == 'X');
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 1u, 100u) == 0u);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 4u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 2u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 15u, 100u) == 0u);
   CHECK(nw_awdl_proto_ch6_active(&p, 0u));
   CHECK(nw_awdl_proto_master_channel(&p) == 149u);
 
-  /* Country CN switches to Apple CN primary social channels: ch 6 + ch 149 (master 149). */
+  /* Verify exact overlap with real macOS 27.3 CN Low Power schedule
+   * [4, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0] even while XX! */
+  const uint8_t apple_cn_lp[16] = {4,0,149,0, 0,0,0,0, 6,0,149,0, 0,0,0,0};
+  unsigned overlap_xx = 0u;
+  for (unsigned i = 0u; i < 16u; i++) {
+    if (apple_cn_lp[i] && p.idle_chanseq[i] == apple_cn_lp[i]) overlap_xx++;
+  }
+  CHECK(overlap_xx == 3u);
+
+  /* Country CN switches to Apple CN primary social channels: slot 8=6, slots 0/2/10=149. */
   nw_awdl_proto_set_country(&p, "CN");
   CHECK(p.country_code[0] == 'C' && p.country_code[1] == 'N');
   CHECK(nw_awdl_proto_master_channel(&p) == 149u);
   CHECK(nw_awdl_proto_secondary_channel(&p) == 6u);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 2u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 4u, 100u) == 0u);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
   CHECK(nw_awdl_proto_ch6_active(&p, 100u));
 
-  /* Country DE switches to ch 6 + ch 44 (master 44, no ch 149). */
+  /* Country DE switches to ch 6 (slot 8) + ch 44 (slots 0/2/10, no ch 149). */
   nw_awdl_proto_set_country(&p, "DE");
   CHECK(p.country_code[0] == 'D' && p.country_code[1] == 'E');
   CHECK(nw_awdl_proto_master_channel(&p) == 44u);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
 
-  /* Country US switches to ch 6 + ch 44 (master) + ch 149. */
+  /* Country US switches to ch 44 (slots 0/2) + ch 6 (slot 8) + ch 149 (slot 10). */
   nw_awdl_proto_set_country(&p, "US");
   CHECK(p.country_code[0] == 'U' && p.country_code[1] == 'S');
   CHECK(nw_awdl_proto_master_channel(&p) == 44u);
   CHECK(nw_awdl_proto_secondary_channel(&p) == 149u);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 4u, 100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 2u, 100u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 10u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
 
   /* Switch back to CN and verify TCP SYN escalation + consecutive slot dwell. */
   nw_awdl_proto_set_country(&p, "CN");
@@ -161,10 +176,11 @@ static void test_schedule_escalation_and_ch6_coex(void) {
   CHECK(!nw_awdl_proto_is_escalated(&p, 100u));
   CHECK(nw_awdl_proto_note_tx_eth(&p, syn_pkt, sizeof(syn_pkt), 100u));
   CHECK(nw_awdl_proto_is_escalated(&p, 100u));
-  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 0u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 1u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 2u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 3u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 9u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
   /* Slot 1..3 are 3 consecutive ch 149 slots -> 48 ms dwell (bounded in [20, 64] ms). */
   CHECK(nw_awdl_proto_consecutive_slot_dwell_ms(&p, 17u) == 48u);
@@ -321,13 +337,27 @@ static void test_mif_and_peer_table_cap(void) {
         NW_MGMT_RX_AWDL_PSF);
   CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, cn_psf, cn_len, 1000u) == 0);
   CHECK(!nw_awdl_proto_is_master(&slave));
-  CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 0u, 1100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
-  CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 8u, 1100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 0u, 1100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 2u, 1100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 8u, 1100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 10u, 1100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 4u, 1100u) == 0u);
   /* Peer ages out (> 5000 ms) -> reverts to self-master and US default schedule. */
   nw_awdl_proto_expire_peers(&slave, 7000u);
   CHECK(nw_awdl_proto_is_master(&slave));
-  CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 4u, 7000u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 0u, 7000u) == NW_AWDL_SOCIAL_CH_44_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 8u, 7000u) == NW_AWDL_SOCIAL_CH_6_MHZ);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 10u, 7000u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+
+  /* Peer country sync: when local country is still unset ("XX"), adopting an elected
+   * CN Apple Master also updates country_code to "CN" so DataPathState (0x0C) aligns. */
+  struct nw_awdl_proto xx_slave;
+  CHECK(nw_awdl_proto_init(&xx_slave, slave_mac, 1000u) == 0);
+  nw_awdl_proto_set_enabled(&xx_slave, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  CHECK(xx_slave.country_code[0] == 'X' && xx_slave.country_code[1] == 'X');
+  CHECK(nw_awdl_proto_ingest_rx(&xx_slave, &meta, cn_psf, cn_len, 1000u) == 0);
+  CHECK(!nw_awdl_proto_is_master(&xx_slave));
+  CHECK(xx_slave.country_code[0] == 'C' && xx_slave.country_code[1] == 'N');
 }
 
 static bool find_tlv(const uint8_t *frame, size_t flen, uint8_t type,
@@ -400,8 +430,10 @@ static void test_26c5035r_tlvs_service_params_and_coexistence(void) {
   /* 0x12 ChanSeq: 38 B value, encoding=3 (opclass), NO 0x02 ChanSeq emitted! */
   CHECK(find_tlv(psf, plen, NW_AWDL_TLV_CHANSEQ, &v, &vl));
   CHECK(vl == 38u && v[0] == 15u && v[1] == NW_AWDL_CHANSEQ_ENC_OPCLASS);
-  CHECK(v[6] == 6u && v[7] == 81u);
-  CHECK(v[6 + 8 * 2] == 149u && v[6 + 8 * 2 + 1] == 125u);
+  CHECK(v[6 + 0 * 2] == 149u && v[6 + 0 * 2 + 1] == 125u);
+  CHECK(v[6 + 2 * 2] == 149u && v[6 + 2 * 2 + 1] == 125u);
+  CHECK(v[6 + 8 * 2] == 6u && v[6 + 8 * 2 + 1] == 81u);
+  CHECK(v[6 + 10 * 2] == 149u && v[6 + 10 * 2 + 1] == 125u);
   CHECK(!find_tlv(psf, plen, NW_AWDL_TLV_SERVICE_RESPONSE, NULL, NULL));
   /* 0x05 Election v1 (23 B) & 0x18 Election v2 (40 B). */
   CHECK(find_tlv(psf, plen, NW_AWDL_TLV_ELECTION, &v, &vl) && vl == 23u);

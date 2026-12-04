@@ -258,7 +258,50 @@
  
 --- a/wifi7/dp_rx.c
 +++ b/wifi7/dp_rx.c
-@@ -1701,9 +1701,46 @@
+@@ -1384,6 +1384,42 @@
+ 	rxcb = ATH12K_SKB_RXCB(msdu);
+ 	dma_unmap_single(dp->dev, rxcb->paddr, msdu->len + skb_tailroom(msdu),
+ 			 DMA_FROM_DEVICE);
++	{
++		extern int nw_awdl_bridge_is_active(void);
++		extern int nw_awdl_is_action_frame(const u8 *frame, size_t len);
++		extern int nw_awdl_mgmt_rx_hook(const u8 *frame, size_t len,
++						u32 freq_mhz, s8 rssi_dbm,
++						u64 rx_ts_us);
++		extern int nw_awdl_is_data_frame(const u8 *frame, size_t len);
++		extern int nw_awdl_data_rx_hook(const u8 *frame, size_t len,
++						u32 freq_mhz, s8 rssi_dbm);
++		if (nw_awdl_bridge_is_active()) {
++			struct hal_rx_desc *rx_desc = (struct hal_rx_desc *)msdu->data;
++			struct ieee80211_rx_status rxs = {};
++			struct hal_rx_desc_data rx_info = { .rx_status = &rxs };
++			ath12k_dp_extract_rx_desc_data(dp->hal, &rx_info, rx_desc, rx_desc);
++			if (!(rx_info.err_bitmap & HAL_RX_MPDU_ERR_FCS) &&
++			    (rx_info.decap_type == DP_RX_DECAP_TYPE_NATIVE_WIFI ||
++			     rx_info.decap_type == DP_RX_DECAP_TYPE_RAW)) {
++				u32 off = dp->ab->hal.hal_desc_sz + rx_info.l3_pad_bytes;
++				u32 flen = rx_info.msdu_len;
++				u32 freq = (dp->ab->num_radios > 0 && dp->ab->pdevs[0].ar) ?
++					   dp->ab->pdevs[0].ar->scan.roc_freq : 0;
++				if (off + flen <= DP_RX_BUFFER_SIZE) {
++					if (rx_info.decap_type == DP_RX_DECAP_TYPE_RAW &&
++					    flen > FCS_LEN)
++						flen -= FCS_LEN;
++					if (nw_awdl_is_action_frame(msdu->data + off, flen))
++						nw_awdl_mgmt_rx_hook(msdu->data + off, flen,
++								     freq, -50,
++								     ktime_get_ns() / 1000ULL);
++					else if (nw_awdl_is_data_frame(msdu->data + off, flen))
++						nw_awdl_data_rx_hook(msdu->data + off, flen,
++								     freq, -50);
++				}
++			}
++		}
++	}
+ 	dev_kfree_skb_any(msdu);
+ 
+ 	return 0;
+@@ -1705,9 +1741,46 @@
  		}
  		fallthrough;
  	default:
@@ -308,23 +351,40 @@
  		drop = true;
  		break;
  	}
-@@ -2107,6 +2144,53 @@
- 	return ret;
- }
+@@ -2108,6 +2181,103 @@
+ 						       &tlv_filter);
+ 	}
  
++	return ret;
++}
++
 +int ath12k_dp_rxdma_ring_sel_config_wcn7850_awdl(struct ath12k_base *ab, int mode)
 +{
 +	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
 +	struct htt_rx_ring_tlv_filter tlv_filter = {};
++	struct htt_rx_ring_tlv_filter mon_filter = {};
 +	u32 ring_id;
 +	int ret = 0;
 +	u32 hal_rx_desc_sz = ab->hal.hal_desc_sz;
 +	int i;
 +
-+	if (mode <= 0)
++	if (mode <= 0) {
++		mon_filter.rxmon_disable = true;
++		for (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {
++			if (!dp->rx_mon_status_refill_ring[i].refill_buf_ring.vaddr)
++				continue;
++			ring_id = dp->rx_mon_status_refill_ring[i].refill_buf_ring.ring_id;
++			(void)ath12k_dp_tx_htt_rx_filter_setup(ab, ring_id, i,
++							      HAL_RXDMA_MONITOR_STATUS,
++							      RX_MON_STATUS_BUF_SIZE,
++							      &mon_filter);
++		}
 +		return ath12k_dp_rxdma_ring_sel_config_wcn7850(ab);
++	}
 +
 +	tlv_filter.rx_filter = HTT_RX_TLV_FLAGS_RXDMA_RING;
++	tlv_filter.enable_log_mgmt_type = true;
++	tlv_filter.conf_len_mgmt = HTT_RX_RING_DEFAULT_DMA_LENGTH;
 +	tlv_filter.pkt_filter_flags1 = HTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
 +				       HTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK |
 +				       HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
@@ -336,6 +396,8 @@
 +				       HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
 +				       HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_NULL_DATA;
 +	if (mode >= 2) {
++		tlv_filter.enable_log_data_type = true;
++		tlv_filter.conf_len_data = HTT_RX_RING_DEFAULT_DMA_LENGTH;
 +		tlv_filter.pkt_filter_flags3 |= HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
 +						HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
 +						HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
@@ -355,10 +417,184 @@
 +						       HAL_RXDMA_BUF,
 +						       DP_RXDMA_REFILL_RING_SIZE,
 +						       &tlv_filter);
++		if (ret)
++			return ret;
 +	}
-+	return ret;
-+}
 +
- int ath12k_dp_rxdma_ring_sel_config_qcc2072(struct ath12k_base *ab)
- {
- 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++	/* On WCN7850 (rxdma1_enable=false), MO (Monitor Other) Action/Data frames from
++	 * foreign BSSID 00:25:00:FF:94:73 route through HAL_RXDMA_MONITOR_STATUS +
++	 * rxdma_err_dst_ring rather than REO. Subscribe only ACTION/ACTION_NOACK (mode 1)
++	 * plus MD/MO data (mode 2) on HAL_RXDMA_MONITOR_STATUS. */
++	mon_filter.rx_filter = HTT_RX_MON_FILTER_TLV_FLAGS_MON_STATUS_RING;
++	mon_filter.drop_threshold_valid = true;
++	mon_filter.rx_drop_threshold = HTT_RX_RING_TLV_DROP_THRESHOLD_VALUE;
++	mon_filter.enable_log_mgmt_type = true;
++	mon_filter.conf_len_mgmt = HTT_RX_RING_DEFAULT_DMA_LENGTH;
++	mon_filter.enable_rx_tlv_offset = true;
++	mon_filter.rx_tlv_offset = HTT_RX_RING_PKT_TLV_OFFSET;
++	mon_filter.pkt_filter_flags1 = tlv_filter.pkt_filter_flags1;
++	if (mode >= 2) {
++		mon_filter.enable_log_data_type = true;
++		mon_filter.conf_len_data = HTT_RX_RING_DEFAULT_DMA_LENGTH;
++		mon_filter.pkt_filter_flags3 = HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
++					       HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
++					       HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
++					       HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_UCAST;
++	}
++	for (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {
++		if (!dp->rx_mon_status_refill_ring[i].refill_buf_ring.vaddr)
++			continue;
++		ring_id = dp->rx_mon_status_refill_ring[i].refill_buf_ring.ring_id;
++		ret = ath12k_dp_tx_htt_rx_filter_setup(ab, ring_id, i,
++						       HAL_RXDMA_MONITOR_STATUS,
++						       RX_MON_STATUS_BUF_SIZE,
++						       &mon_filter);
++		if (ret)
++			return ret;
++	}
+ 	return ret;
+ }
+ 
+
+--- a/wifi7/dp_mon.c
++++ b/wifi7/dp_mon.c
+@@ -2487,6 +2487,54 @@
+ 	if (!mon_skb)
+ 		goto mon_deliver_fail;
+ 
++	{
++		struct ath12k *ar = ath12k_pdev_dp_to_ar(dp_pdev);
++		extern int nw_awdl_bridge_is_active(void);
++		extern void nw_awdl_mon_stat_hook(u32 ppdu, u32 mpdu);
++		extern int nw_awdl_is_action_frame(const u8 *frame, size_t len);
++		extern int nw_awdl_mgmt_rx_hook(const u8 *frame, size_t len,
++						u32 freq_mhz, s8 rssi_dbm,
++						u64 rx_ts_us);
++		extern int nw_awdl_is_data_frame(const u8 *frame, size_t len);
++		extern int nw_awdl_data_rx_hook(const u8 *frame, size_t len,
++						u32 freq_mhz, s8 rssi_dbm);
++		if (ar && !ar->monitor_started && nw_awdl_bridge_is_active()) {
++			u32 freq = rxs->freq ? rxs->freq :
++				   (ppduinfo->freq ? ppduinfo->freq : ar->scan.roc_freq);
++			s32 nf = 0;
++			s8 rssi;
++			spin_lock_bh(&ar->data_lock);
++			nf = ath12k_pdev_get_noise_floor(ar);
++			spin_unlock_bh(&ar->data_lock);
++			rssi = test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT,
++					ar->ab->wmi_ab.svc_map) ?
++			       (s8)ppduinfo->rssi_comb :
++			       (s8)(ppduinfo->rssi_comb + nf);
++			while (mon_skb) {
++				skb_next = mon_skb->next;
++				mon_skb->next = NULL;
++				nw_awdl_mon_stat_hook(0, 1);
++				if (!(mon_mpdu->err_bitmap & HAL_RX_MPDU_ERR_FCS) &&
++				    !skb_is_nonlinear(mon_skb)) {
++					u32 flen = mon_skb->len;
++					if (flen > FCS_LEN)
++						flen -= FCS_LEN;
++					if (nw_awdl_is_action_frame(mon_skb->data, flen))
++						nw_awdl_mgmt_rx_hook(mon_skb->data, flen, freq,
++								     rssi,
++								     ktime_get_ns() / 1000ULL);
++					else if (nw_awdl_is_data_frame(mon_skb->data, flen))
++						nw_awdl_data_rx_hook(mon_skb->data, flen, freq,
++								     rssi);
++				}
++				dev_kfree_skb_any(mon_skb);
++				mon_skb = skb_next;
++			}
++			rxs->flag = 0;
++			return 0;
++		}
++	}
++
+ 	header = mon_skb;
+ 	rxs->flag = 0;
+ 
+@@ -2674,7 +2722,7 @@
+ 
+ 	is_frag = false;
+ 	is_first_msdu = true;
+-	rx_pkt_offset = sizeof(struct hal_rx_desc);
++	rx_pkt_offset = ab->hal.hal_desc_sz;
+ 
+ 	do {
+ 		if (pmon->mon_last_linkdesc_paddr == paddr) {
+@@ -2690,8 +2738,16 @@
+ 
+ 		ath12k_wifi7_hal_rx_msdu_list_get(ar, msdu_link_desc, &msdu_list,
+ 						  &num_msdus);
++		if (!num_msdus) {
++			spin_unlock_bh(&pmon->mon_lock);
++			return rx_bufs_used;
++		}
+ 		desc_info = ath12k_dp_get_rx_desc(ar->ab->dp,
+ 						  msdu_list.sw_cookie[num_msdus - 1]);
++		if (!desc_info || !desc_info->skb) {
++			spin_unlock_bh(&pmon->mon_lock);
++			return rx_bufs_used;
++		}
+ 		tail_rx_desc = (struct hal_rx_desc *)(desc_info->skb)->data;
+ 
+ 		for (i = 0; i < num_msdus; i++) {
+@@ -2835,7 +2891,12 @@
+ 	LIST_HEAD(rx_desc_used_list);
+ 	struct hal_srng *srng;
+ 
+-	ring_id = dp->rxdma_err_dst_ring[mac_id].ring_id;
++	{
++		int dst_id = (mac_id < ab->hw_params->num_rxdma_dst_ring) ? mac_id : 0;
++		if (!dp->rxdma_err_dst_ring[dst_id].vaddr)
++			return;
++		ring_id = dp->rxdma_err_dst_ring[dst_id].ring_id;
++	}
+ 	srng = &ab->hal.srng_list[ring_id];
+ 
+ 	mon_dst_srng = &ab->hal.srng_list[ring_id];
+@@ -3221,13 +3282,19 @@
+ 
+ 		hal_status = ath12k_wifi7_dp_mon_parse_rx_dest(&ar->dp, pmon, skb);
+ 
+-		if (ar->monitor_started &&
+-		    pmon->mon_ppdu_status == DP_PPDU_STATUS_START &&
+-		    hal_status == HAL_TLV_STATUS_PPDU_DONE) {
+-			rx_mon_stats->status_ppdu_done++;
+-			pmon->mon_ppdu_status = DP_PPDU_STATUS_DONE;
+-			ath12k_wifi7_dp_rx_mon_dest_process(ar, mac_id, *budget, napi);
+-			pmon->mon_ppdu_status = DP_PPDU_STATUS_START;
++		{
++			extern int nw_awdl_bridge_is_active(void);
++			extern void nw_awdl_mon_stat_hook(u32 ppdu, u32 mpdu);
++			if ((ar->monitor_started || nw_awdl_bridge_is_active()) &&
++			    pmon->mon_ppdu_status == DP_PPDU_STATUS_START &&
++			    hal_status == HAL_TLV_STATUS_PPDU_DONE) {
++				rx_mon_stats->status_ppdu_done++;
++				if (!ar->monitor_started)
++					nw_awdl_mon_stat_hook(1, 0);
++				pmon->mon_ppdu_status = DP_PPDU_STATUS_DONE;
++				ath12k_wifi7_dp_rx_mon_dest_process(ar, mac_id, *budget, napi);
++				pmon->mon_ppdu_status = DP_PPDU_STATUS_START;
++			}
+ 		}
+ 
+ 		dev_kfree_skb_any(skb);
+@@ -3417,10 +3484,13 @@
+ 	} else {
+ 		ar = ath12k_pdev_dp_to_ar(dp_pdev);
+ 
+-		if (ar->monitor_started)
+-			num_buffs_reaped =
+-				__ath12k_wifi7_dp_mon_process_ring(ar, mac_id, napi,
+-								   &budget);
++		{
++			extern int nw_awdl_bridge_is_active(void);
++			if (ar->monitor_started || nw_awdl_bridge_is_active())
++				num_buffs_reaped =
++					__ath12k_wifi7_dp_mon_process_ring(ar, mac_id, napi,
++									   &budget);
++		}
+ 	}
+ 
+ 	rcu_read_unlock();

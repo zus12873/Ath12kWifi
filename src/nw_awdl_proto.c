@@ -114,14 +114,20 @@ static void reset_default_schedules(struct nw_awdl_proto *proto) {
   memset(proto->idle_chanseq, 0, sizeof(proto->idle_chanseq));
   memset(proto->active_chanseq, 0, sizeof(proto->active_chanseq));
 
+  /* Match Apple AWDL slot alignment (verified against macOS 27.3 IO80211AWDLPeer
+   * updateNumOfOverlapSlots & live CN/US captures):
+   *   slot 8 = 2.4 GHz ch 6 across all regions;
+   *   slots 0, 2, 10 (idle) / 0..3, 9..11 (active) = 5 GHz social channels.
+   * This guarantees non-zero overlap slots with Apple peers in Low Power and
+   * Discovery schedules even before the first peer frame triggers Master sync. */
   if (is_country_cn(proto->country_code)) {
-    /* China (CN): Apple AWDL uses 2.4 GHz ch 6 + 5 GHz ch 149 social channels
-     * (ch 149 primary master). Keep 2/16 idle slots and 8/16 escalated slots
-     * so STA en0 always retains >= 50% airtime. */
-    proto->idle_chanseq[0] = 6u;
-    proto->idle_chanseq[8] = 149u;
+    /* China (CN): ch 6 (slot 8) + ch 149 (slots 0, 2, 10 idle; 0..3, 9..11 active). */
+    proto->idle_chanseq[0] = 149u;
+    proto->idle_chanseq[2] = 149u;
+    proto->idle_chanseq[8] = 6u;
+    proto->idle_chanseq[10] = 149u;
 
-    proto->active_chanseq[0] = 6u;
+    proto->active_chanseq[0] = 149u;
     proto->active_chanseq[1] = 149u;
     proto->active_chanseq[2] = 149u;
     proto->active_chanseq[3] = 149u;
@@ -132,11 +138,13 @@ static void reset_default_schedules(struct nw_awdl_proto *proto) {
 
     proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_149_MHZ;
   } else if (is_country_ch44_primary_only(proto->country_code)) {
-    /* EU / JP: 2.4 GHz ch 6 + 5 GHz ch 44 social channels. */
-    proto->idle_chanseq[0] = 6u;
-    proto->idle_chanseq[8] = 44u;
+    /* EU / JP: ch 6 (slot 8) + ch 44 (slots 0, 2, 10 idle; 0..3, 9..11 active). */
+    proto->idle_chanseq[0] = 44u;
+    proto->idle_chanseq[2] = 44u;
+    proto->idle_chanseq[8] = 6u;
+    proto->idle_chanseq[10] = 44u;
 
-    proto->active_chanseq[0] = 6u;
+    proto->active_chanseq[0] = 44u;
     proto->active_chanseq[1] = 44u;
     proto->active_chanseq[2] = 44u;
     proto->active_chanseq[3] = 44u;
@@ -147,36 +155,39 @@ static void reset_default_schedules(struct nw_awdl_proto *proto) {
 
     proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_44_MHZ;
   } else if (is_country_us_ca(proto->country_code)) {
-    /* US / CA: ch 6 + ch 44 (master) + ch 149. */
-    proto->idle_chanseq[0] = 6u;
-    proto->idle_chanseq[4] = 44u;
-    proto->idle_chanseq[8] = 149u;
+    /* US / CA: ch 44 (slots 0, 2), ch 6 (slot 8), ch 149 (slot 10). */
+    proto->idle_chanseq[0] = 44u;
+    proto->idle_chanseq[2] = 44u;
+    proto->idle_chanseq[8] = 6u;
+    proto->idle_chanseq[10] = 149u;
 
-    proto->active_chanseq[0] = 6u;
+    proto->active_chanseq[0] = 44u;
     proto->active_chanseq[1] = 44u;
     proto->active_chanseq[2] = 44u;
     proto->active_chanseq[3] = 44u;
-    proto->active_chanseq[8] = 149u;
+    proto->active_chanseq[8] = 6u;
     proto->active_chanseq[9] = 149u;
     proto->active_chanseq[10] = 149u;
     proto->active_chanseq[11] = 149u;
 
     proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_44_MHZ;
   } else {
-    /* World / unset ("XX"): include ch 6 + ch 149 + ch 44 so standalone P2P
-     * AirDrop discovery works in CN, US, and EU before any router 11d beacon. */
-    proto->idle_chanseq[0] = 6u;
-    proto->idle_chanseq[4] = 149u;
-    proto->idle_chanseq[8] = 44u;
+    /* World / unset ("XX"): ch 44 (slot 0), ch 149 (slots 2, 10), ch 6 (slot 8).
+     * Overlaps Apple CN Low Power/Discovery on all 3 slots (2=149, 8=6, 10=149)
+     * and Apple US/EU Discovery on slots 0=44 & 8=6 before any 11d beacon. */
+    proto->idle_chanseq[0] = 44u;
+    proto->idle_chanseq[2] = 149u;
+    proto->idle_chanseq[8] = 6u;
+    proto->idle_chanseq[10] = 149u;
 
-    proto->active_chanseq[0] = 6u;
-    proto->active_chanseq[1] = 149u;
+    proto->active_chanseq[0] = 44u;
+    proto->active_chanseq[1] = 44u;
     proto->active_chanseq[2] = 149u;
     proto->active_chanseq[3] = 149u;
-    proto->active_chanseq[8] = 44u;
-    proto->active_chanseq[9] = 44u;
-    proto->active_chanseq[10] = 44u;
-    proto->active_chanseq[11] = 44u;
+    proto->active_chanseq[8] = 6u;
+    proto->active_chanseq[9] = 149u;
+    proto->active_chanseq[10] = 149u;
+    proto->active_chanseq[11] = 149u;
 
     proto->preferred_5g_freq_mhz = NW_AWDL_SOCIAL_CH_149_MHZ;
   }
@@ -717,6 +728,16 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
       proto->stats.resync_suppressed++;
     }
 
+    /* Adopt elected Apple Master's country code if local regulatory domain is
+     * still unset ("XX") so DataPathState (0x0C) country & social map align. */
+    if (proto->country_code[0] == 'X' && proto->country_code[1] == 'X' &&
+        best_peer->country_code[0] >= 'A' && best_peer->country_code[0] <= 'Z' &&
+        best_peer->country_code[1] >= 'A' && best_peer->country_code[1] <= 'Z' &&
+        !(best_peer->country_code[0] == 'X' && best_peer->country_code[1] == 'X')) {
+      proto->country_code[0] = best_peer->country_code[0];
+      proto->country_code[1] = best_peer->country_code[1];
+    }
+
     /* Always adopt an elected Apple Master's supported channel sequence even when
      * wifip2pd configured a local default SYNC_CHANSEQ (keep >= 4 free slots out
      * of 16 so primary STA en0 is never starved, and spread idle slots across the
@@ -748,7 +769,8 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
           idle_used++;
         }
       }
-      /* Second pass: fill any missing social channel or remaining slots up to 4. */
+      /* Second pass: capture Apple Low-Power social slots (e.g., slots 2 & 10)
+       * or any remaining social channel slots up to 4. */
       for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN && idle_used < 4u; ++i) {
         if (adopted_idle[i] != 0u) continue;
         uint8_t ch = best_peer->chanseq[i];

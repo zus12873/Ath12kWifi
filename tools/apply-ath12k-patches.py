@@ -15,7 +15,7 @@ patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
            ("ath12k-reg-ranges-per-radio.patch", ["core.h", "mac.c", "reg.c"]),
            ("ath12k-bdf-fallback.patch", ["qmi.c"]),
            ("ath12k-awdl-mgmt-rx-hook.patch", ["wmi.c"]),
-           ("ath12k-awdl-live-bridge.patch", ["wmi.c", "dp_rx.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c"])]
+           ("ath12k-awdl-live-bridge.patch", ["wmi.c", "dp_rx.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c", "wifi7/dp_mon.c"])]
 for name, targets in patches:
     patch = root / "tools/patches" / name
     inputs = {}

@@ -17,7 +17,7 @@ out.mkdir(parents=True, exist_ok=True)
 subprocess.run(["bash", str(root / "tools/prepare.sh")], check=True)
 
 compiler = shutil.which("clang") or "cc"
-for target in ("wmi.c", "dp_rx.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c"):
+for target in ("wmi.c", "dp_rx.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c", "wifi7/dp_mon.c"):
     chk = [
         compiler, "-fsyntax-only", "-std=gnu11", "-w", "-DCONFIG_ATH12K_DEBUG",
         "-include", "lx_pci.h",
@@ -107,6 +107,7 @@ for needle in (
     "awdl_idle_unique_offchan_count(",
     "NW_AWDL_BRIDGE_SELF_METRIC",
     "NW_AWDL_SLAVE_MIF_PERIOD_MS",
+    "void nw_awdl_mon_stat_hook(",
 ):
     if needle not in bridge_src:
         raise SystemExit(f"FAIL: src/nw_awdl_bridge.c missing required invariant: {needle}")
@@ -144,16 +145,23 @@ if "nw_awdl_is_action_frame(" not in dp_rx_src:
 w7_dp_rx_src = (root / "out/ath12k-src/wifi7/dp_rx.c").read_text()
 if "HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK" not in w7_dp_rx_src:
     raise SystemExit("FAIL: wifi7/dp_rx.c missing ACTION_NOACK RXDMA filter")
+if "HAL_RXDMA_MONITOR_STATUS" not in w7_dp_rx_src:
+    raise SystemExit("FAIL: wifi7/dp_rx.c missing HAL_RXDMA_MONITOR_STATUS AWDL filter setup")
 if "nw_awdl_is_action_frame(" not in w7_dp_rx_src:
     raise SystemExit("FAIL: wifi7/dp_rx.c missing nw_awdl_is_action_frame RXDMA err capture")
-print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c/dp_rx.c cd88n invariants check")
+w7_dp_mon_src = (root / "out/ath12k-src/wifi7/dp_mon.c").read_text()
+if "nw_awdl_mon_stat_hook(" not in w7_dp_mon_src:
+    raise SystemExit("FAIL: wifi7/dp_mon.c missing AWDL monitor-ring interception")
+if "num_rxdma_dst_ring" not in w7_dp_mon_src:
+    raise SystemExit("FAIL: wifi7/dp_mon.c missing WCN7850 rxdma_err_dst_ring clamp")
+print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c/dp_rx.c/dp_mon.c cd88o invariants check")
 
 (out / "report.json").write_text(json.dumps({
     "passed": True,
     "hardware_verified": False,
     "sanitizers": ["address", "undefined"],
     "freestanding_checked": True,
-    "patched_ath12k_checked": ["wmi.c", "dp_rx.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c"],
+    "patched_ath12k_checked": ["wmi.c", "dp_rx.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c", "wifi7/dp_mon.c"],
     "output": run.stdout.strip(),
     "source_sha256": {
         str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()

@@ -91,6 +91,7 @@ struct nw_awdl_runtime {
   uint32_t roc_ch6, roc_ch44, roc_ch149;
   uint32_t tx_submit_ok, tx_submit_err;
   uint32_t tx_compl_ok, tx_compl_err, tx_compl_last_status;
+  uint32_t mon_ppdu, mon_mpdu;
   uint64_t last_diag_log_ms;
 
   /* Bounded data RX ring (populated by nw_awdl_data_rx_hook, drained on worker) */
@@ -659,6 +660,13 @@ void nw_awdl_mgmt_tx_compl_hook(uint32_t status) {
   lx_shared_spin_unlock(&g_awdl_lock);
 }
 
+void nw_awdl_mon_stat_hook(uint32_t ppdu, uint32_t mpdu) {
+  struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+  if (!rt) return;
+  if (ppdu) __atomic_fetch_add(&rt->mon_ppdu, ppdu, __ATOMIC_RELAXED);
+  if (mpdu) __atomic_fetch_add(&rt->mon_mpdu, mpdu, __ATOMIC_RELAXED);
+}
+
 int nw_awdl_data_rx_hook(const uint8_t *frame, size_t len,
                          uint32_t freq_mhz, int8_t rssi_dbm) {
   (void)freq_mhz;
@@ -1079,12 +1087,14 @@ void nw_awdl_bridge_step(void) {
            live_cc[0], live_cc[1], (unsigned)nw_awdl_proto_master_channel(&rt->proto));
   }
   if (emit_diag) {
-    lx_log(6, "awdl: st p=%u r=%u/%u c=%u/%u/%u tx=%u/%u/%u ps=%u/%u mi=%u/%u da=%u/%u mg=%u/%u/%u",
-           (unsigned)peer_count, rt->roc_starts, rt->roc_ready,
+    uint32_t d_mon_ppdu = __atomic_load_n(&rt->mon_ppdu, __ATOMIC_RELAXED);
+    uint32_t d_mon_mpdu = __atomic_load_n(&rt->mon_mpdu, __ATOMIC_RELAXED);
+    lx_log(6, "awdl: st p=%u c=%u/%u/%u tx=%u/%u ps=%u/%u mi=%u/%u da=%u/%u mg=%u/%u/%u mo=%u/%u",
+           (unsigned)peer_count,
            rt->roc_ch6, rt->roc_ch44, rt->roc_ch149,
-           rt->tx_submit_ok, d_tx_cok, d_tx_cerr,
+           d_tx_cok, d_tx_cerr,
            d_tx_psf, d_rx_psf, d_tx_mif, d_rx_mif, d_tx_data, d_rx_data,
-           d_mgmt_tot, d_mgmt_act, d_mgmt_apl);
+           d_mgmt_tot, d_mgmt_act, d_mgmt_apl, d_mon_ppdu, d_mon_mpdu);
   }
   /* WCN7850 3-mode RXDMA filter:
    *   mode 1 (peer_count == 0): FP data + FP/MD/MO ACTION & ACTION_NOACK only (zero data flood)
