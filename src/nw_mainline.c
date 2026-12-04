@@ -611,10 +611,18 @@ void nw_mainline_run(void) {
   }
   memzero_explicit(&pending, sizeof(pending)); nw_mainline_poll();
 }
+static int nw_mainline_tx_pending(void) {
+  lx_shared_spin_lock(&boundary_lock);
+  bool pending = tx_count != 0;
+  lx_shared_spin_unlock(&boundary_lock);
+  return pending ? 1 : 0;
+}
 void nw_mainline_poll(void) {
   /* ndo_start_xmit is a nonblocking softirq entry in Linux. Let data move
-   * through firmware/control waits; it never acquires the wiphy mutex. */
-  if (nw_mainline_pending() && !stopping) queue_work(system_bh_wq, &transmit_work);
+   * through firmware/control waits; it never acquires the wiphy mutex.
+   * Only queue transmit_work for STA Ethernet TX — AWDL bridge events are
+   * drained by nw_mainline_run() and must not spin transmit_work inside lx_pump(). */
+  if (nw_mainline_tx_pending() && !stopping) queue_work(system_bh_wq, &transmit_work);
 }
 void nw_mainline_shutdown(void) {
   lx_shared_spin_lock(&boundary_lock); stopping = true; teardown_active = false; join_waiting = false; active_scan_unscoped = false;
@@ -626,7 +634,7 @@ void nw_mainline_shutdown(void) {
   nw_awdl_bridge_shutdown();
   nw_awdl_rx_hook_unbind(NULL);
   cancel_work_sync(&transmit_work);
-  while (nw_mainline_pending()) transmit();
+  while (nw_mainline_tx_pending()) transmit();
   lx_shared_spin_lock(&boundary_lock); struct nw_bss_info *snapshot = bsses; bsses = NULL; bss_count = 0; lx_shared_spin_unlock(&boundary_lock);
   kfree(snapshot);
 }
@@ -644,6 +652,6 @@ void nw_mainline_p2p_coex_get(struct nw_sta_coex_state *out) {
   lx_shared_spin_lock(&boundary_lock); sync_p2p_coex_locked(); *out = p2p_coex; lx_shared_spin_unlock(&boundary_lock);
 }
 struct nw_roc_engine *nw_mainline_p2p_roc(void) { return &p2p_roc; }
-int nw_mainline_pending(void) { lx_shared_spin_lock(&boundary_lock); bool pending = tx_count != 0; lx_shared_spin_unlock(&boundary_lock); return pending || nw_awdl_bridge_pending(); }
+int nw_mainline_pending(void) { return nw_mainline_tx_pending() || nw_awdl_bridge_pending(); }
 unsigned nw_rx_backlog(void) { return 0; } /* Input is delivered at the NAPI boundary, without another RX queue. */
 unsigned nw_rx_dropped(void) { return rx_drops; }

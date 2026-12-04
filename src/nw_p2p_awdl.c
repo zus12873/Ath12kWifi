@@ -854,6 +854,22 @@ enum nw_mgmt_rx_class nw_awdl_rx_ring_ingest(struct nw_awdl_rx_ring *ring,
                                              uint64_t rx_ts_us) {
   if (!ring || !ring->enabled) return NW_MGMT_RX_OTHER;
 
+  ring->stats.rx_mgmt_total++;
+  if (frame && len >= NW_IEEE80211_HDR_LEN) {
+    uint16_t fc = read_le16(frame);
+    if ((fc & NW_IEEE80211_FCTL_FTYPE_MASK) == NW_IEEE80211_FCTL_FTYPE_MGMT &&
+        (fc & NW_IEEE80211_FCTL_STYPE_MASK) == NW_IEEE80211_FCTL_STYPE_ACTION) {
+      ring->stats.rx_mgmt_action++;
+      if (len >= NW_IEEE80211_HDR_LEN + NW_AWDL_VENDOR_HDR_LEN &&
+          frame[24u] == NW_WLAN_CATEGORY_VENDOR_SPEC &&
+          frame[25u] == NW_AWDL_OUI_0 &&
+          frame[26u] == NW_AWDL_OUI_1 &&
+          frame[27u] == NW_AWDL_OUI_2) {
+        ring->stats.rx_apple_vendor++;
+      }
+    }
+  }
+
   struct nw_awdl_rx_meta meta;
   enum nw_mgmt_rx_class cls = nw_awdl_classify_rx_frame(frame, len, freq_mhz, rssi_dbm, rx_ts_us, &meta);
   if (cls == NW_MGMT_RX_OTHER) {

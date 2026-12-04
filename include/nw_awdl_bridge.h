@@ -35,6 +35,7 @@ int nw_awdl_is_data_frame(const uint8_t *frame, size_t len);
  * Both return immediately with zero locking when AWDL is disabled. */
 void nw_awdl_scan_event_hook(uint32_t freq_mhz, int is_foreign_chan,
                              int is_completed, int is_error);
+void nw_awdl_mgmt_tx_compl_hook(uint32_t status);
 int nw_awdl_data_rx_hook(const uint8_t *frame, size_t len,
                          uint32_t freq_mhz, int8_t rssi_dbm);
 

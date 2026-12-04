@@ -101,9 +101,14 @@ for needle in (
     "int nw_wifi_awdl_tx_action(",
     "int nw_wifi_awdl_set_service_tlvs(",
     "rt->tx_kick = false;",
+    "g_awdl_cfg.sleep_quiesced = false;",
+    "void nw_awdl_mgmt_tx_compl_hook(",
+    "awdl_hw_set_rx_filter(rt, peer_count > 0u);",
 ):
     if needle not in bridge_src:
         raise SystemExit(f"FAIL: src/nw_awdl_bridge.c missing required invariant: {needle}")
+if "if (cfg.enable) g_awdl_cfg.sleep_quiesced = false;" in bridge_src:
+    raise SystemExit("FAIL: sleep_quiesced must be cleared unconditionally when consumed")
 if "slot_freq != rt->last_slot_freq" in bridge_src:
     raise SystemExit("FAIL: src/nw_awdl_bridge.c must not trigger state_changed on slot_freq toggles")
 proto_hdr = (root / "include/nw_awdl_proto.h").read_text()
@@ -120,7 +125,17 @@ fn_timeout = mac_src[mac_src.index("static void ath12k_scan_timeout_work("):]
 fn_timeout = fn_timeout[:fn_timeout.index("\n}\n")]
 if "wiphy_work_flush(ath12k_ar_to_hw(ar)->wiphy, &ar->scan.vdev_clean_wk);" not in fn_timeout:
     raise SystemExit("FAIL: ath12k_scan_timeout_work must flush vdev_clean_wk before unlocking wiphy")
-print("PASS: nw_awdl_bridge.c and patched ath12k mac.c P2P_DEVICE/ROC race & leak invariants check")
+if "if (!ahvif->links_map && ahvif->vif->type != NL80211_IFTYPE_P2P_DEVICE)" not in mac_src:
+    raise SystemExit("FAIL: ath12k_mac_find_link_id_by_ar must allocate P2P_DEVICE on ATH12K_FIRST_SCAN_LINK")
+if "arvif->ahvif->vif->type == NL80211_IFTYPE_P2P_DEVICE &&" not in mac_src:
+    raise SystemExit("FAIL: ath12k_scan_vdev_clean_work must keep P2P_DEVICE scan vdev warm while AWDL active")
+hw_src = (root / "out/ath12k-src/wifi7/hw.c").read_text()
+if "!rcu_access_pointer(ahvif->link[link_id])" not in hw_src:
+    raise SystemExit("FAIL: wifi7/hw.c missing defensive P2P_DEVICE link_id fallback")
+wmi_src = (root / "out/ath12k-src/wmi.c").read_text()
+if "nw_awdl_mgmt_tx_compl_hook(status);" not in wmi_src:
+    raise SystemExit("FAIL: wmi.c missing nw_awdl_mgmt_tx_compl_hook in wmi_process_mgmt_tx_comp")
+print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c cd88m invariants check")
 
 (out / "report.json").write_text(json.dumps({
     "passed": True,

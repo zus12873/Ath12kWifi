@@ -494,11 +494,25 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
   assert(interfaces == 1 && awdl_rx_filter_state == 0 && hw_roc_starts == 0);
   authorized_fixture();
 
-  /* STA is now UP -> AWDL creates P2P_DEVICE, enables RX filter, starts HW ROC, and coalesces PSF/MIF TX. */
+  /* STA is now UP -> AWDL creates P2P_DEVICE, keeps stock FP-only RXDMA filter while peer_count==0,
+   * starts HW ROC, and coalesces PSF/MIF TX. */
   nw_mainline_run();
-  assert(interfaces == 2 && awdl_rx_filter_state == 1 && hw_roc_starts == 1);
+  assert(interfaces == 2 && awdl_rx_filter_state == 0 && hw_roc_starts == 1);
   assert(hw_roc_last_duration >= 36u && hw_roc_min_duration >= 36u);
   assert(p2p_roc.state == NW_ROC_ON_CHANNEL && warn_count == 0);
+
+  /* Peer discovery (peer_count 0 -> 1) enables promiscuous MD/MO RXDMA data filter cleanly. */
+  const u8 peer_mac_bcd[6] = {0x02, 0x33, 0x44, 0x55, 0x66, 0x77};
+  const u8 bcast_bcd[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+  u8 psf_body_bcd[16] = {0x7fu, 0x00u, 0x17u, 0xf2u, 0x08u, 0x10u, NW_AWDL_SUBTYPE_PSF, 0};
+  u8 psf_dot11_bcd[NW_AWDL_MAX_FRAME_LEN];
+  size_t psf_len_bcd = 0;
+  assert(nw_awdl_wrap_raw_action_frame(bcast_bcd, peer_mac_bcd, NULL, 1u, psf_body_bcd,
+                                       sizeof(psf_body_bcd), psf_dot11_bcd,
+                                       sizeof(psf_dot11_bcd), &psf_len_bcd) == 0);
+  assert(nw_awdl_mgmt_rx_hook(psf_dot11_bcd, psf_len_bcd, 5180u, -45, 50000ULL) == 1);
+  nw_mainline_run();
+  assert(awdl_rx_filter_state == 1);
 
   /* Bug C: AWDL data TX with >= 20 ms remaining coalesces onto active ROC (no secondary 10 ms ROC). */
   uint8_t eth_ip6[60];
@@ -766,9 +780,18 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   assert(nw_wifi_awdl_tx_action(peer_mac, 2437u, body, sizeof(body)) == 0);
   nw_mainline_run();
   assert(nw_awdl_bridge_next_wait_ms(1000u) > 0u);
-  /* Clear mismatched AF via sleep quiesce and re-enable cleanly */
+  /* Clear mismatched AF via sleep quiesce: Bug 2A regression — sleep_quiesced MUST be
+   * consumed when !enable so nw_awdl_bridge_pending() & nw_mainline_pending() drop to 0
+   * and the worker returns to sleeping instead of busy-spinning at 100% CPU! */
   nw_wifi_awdl_sleep_quiesce();
+  assert(nw_awdl_bridge_pending() == 1 && nw_mainline_pending() == 1);
+  /* Bug 2B regression: AWDL pending with tx_count==0 must NOT queue transmit_work! */
+  nw_mainline_poll();
+  assert(!work_pending(&transmit_work));
   nw_mainline_run();
+  assert(nw_awdl_bridge_pending() == 0 && nw_mainline_pending() == 0);
+  assert(nw_awdl_bridge_next_wait_ms(1000u) == 1000u);
+  assert(awdl_rx_filter_state == 0);
   assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, NULL) == 0);
   nw_mainline_run();
   if (hw_roc_running) simulate_hw_roc_expire();
@@ -801,20 +824,32 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   assert(last_tx_len == NW_IEEE80211_HDR_LEN + sizeof(body));
   assert(memcmp(last_tx_frame + 4, bcast, 6u) == 0);
 
-  /* Bug 5: STA-throughput off-channel ROC home-channel return gap!
-   * STA is connected on 5180 MHz, AWDL runs off-channel on 5220 MHz. */
+  /* Bug 5 + cd88m Bug 3D: STA-throughput off-channel ROC home-channel return gap!
+   * STA is connected on 5180 MHz, AWDL runs off-channel on 5220 MHz.
+   * With peer_count == 0 and unescalated, idle discovery enforces 128 ms gap and 56 ms dwell;
+   * once escalated or peer_count > 0, gap drops to 32 ms / 64 ms respectively. */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  assert(p2p_roc.state == NW_ROC_IDLE);
+  /* Expire escalation window (NW_AWDL_ESCALATION_HOLD_MS = 5000 ms) so idle gap applies. */
+  ticks += 6000u;
+  nw_mainline_run();
   if (hw_roc_running) simulate_hw_roc_expire();
   nw_mainline_run();
   assert(p2p_roc.state == NW_ROC_IDLE);
   unsigned starts_after_end = hw_roc_starts;
-  /* Advance 32 ms (< 64 ms baseline gap) on an active 5220 MHz slot -> ROC deferred! */
-  ticks += 32u;
+  /* Advance 64 ms (< 128 ms idle discovery gap) on an active 5220 MHz slot -> ROC deferred! */
+  ticks += 64u;
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end && p2p_roc.state == NW_ROC_IDLE);
-  /* Advance past 64 ms baseline gap -> ROC allowed! */
-  ticks += 32u;
+  /* Advance past 128 ms idle discovery gap -> ROC allowed with >= 56 ms discovery dwell! */
+  ticks += 64u;
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end + 1u && p2p_roc.state == NW_ROC_ON_CHANNEL);
+  assert(hw_roc_last_duration >= 56u);
+  /* Verify WMI mgmt TX completion hook accepts ok & error statuses cleanly. */
+  nw_awdl_mgmt_tx_compl_hook(0u);
+  nw_awdl_mgmt_tx_compl_hook(3u);
   simulate_hw_roc_expire();
   nw_mainline_run();
   starts_after_end = hw_roc_starts;
@@ -825,12 +860,18 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   struct nw_sta_coex_state coex_snap;
   nw_mainline_p2p_coex_get(&coex_snap);
   assert(coex_snap.connected && coex_snap.high_throughput && coex_snap.home_freq_mhz == 5180u);
-  ticks += 128u; /* > 64 ms baseline gap, but < 250 ms streaming gap */
+  ticks += 160u; /* > 128 ms idle gap, but < 250 ms streaming gap */
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end && p2p_roc.state == NW_ROC_IDLE);
-  ticks += 160u; /* now >= 250 ms since last off-channel ROC end -> allowed! */
+  ticks += 120u; /* now >= 250 ms since last off-channel ROC end -> allowed with 36 ms dwell! */
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end + 1u && p2p_roc.state == NW_ROC_ON_CHANNEL);
+
+  /* Bug 3D fair multi-channel sweep: when idle on [5220, 0, 5220, 0...] vs [5180, 5220],
+   * ensure 30 s periodic stat log path executes cleanly without warnings. */
+  ticks += 31000u;
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
 
   /* Clean teardown + audit regression (re-init must free existing service_tlvs without leaking). */
   assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);

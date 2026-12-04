@@ -1,6 +1,26 @@
 --- a/wmi.c
 +++ b/wmi.c
-@@ -6409,10 +6409,19 @@
+@@ -6311,6 +6311,7 @@
+ 	spin_unlock_bh(&ar->txmgmt_idr_lock);
+ 
+ 	skb_cb = ATH12K_SKB_CB(msdu);
++	bool is_p2p_dev = skb_cb->vif && skb_cb->vif->type == NL80211_IFTYPE_P2P_DEVICE;
+ 	dma_unmap_single(ar->ab->dev, skb_cb->paddr, msdu->len, DMA_TO_DEVICE);
+ 
+ 	info = IEEE80211_SKB_CB(msdu);
+@@ -6328,6 +6329,11 @@
+ 	if ((info->flags & IEEE80211_TX_CTL_NO_ACK) && !status)
+ 		info->flags |= IEEE80211_TX_STAT_NOACK_TRANSMITTED;
+ 
++	if (is_p2p_dev) {
++		extern void nw_awdl_mgmt_tx_compl_hook(u32 status);
++		nw_awdl_mgmt_tx_compl_hook(status);
++	}
++
+ 	ieee80211_tx_status_irqsafe(ath12k_ar_to_hw(ar), msdu);
+ 
+ 	num_mgmt = atomic_dec_if_positive(&ar->num_pending_mgmt_tx);
+@@ -6409,10 +6415,19 @@
  			    ath12k_scan_state_str(ar->scan.state),
  			    ar->scan.state);
  		break;
@@ -22,7 +42,7 @@
  	}
  }
  
-@@ -6436,9 +6445,18 @@
+@@ -6436,9 +6451,18 @@
  			    ar->scan.state);
  		break;
  	case ATH12K_SCAN_RUNNING:
@@ -43,7 +63,7 @@
  	}
  }
  
-@@ -6477,8 +6495,12 @@
+@@ -6477,8 +6501,12 @@
  	case ATH12K_SCAN_ABORTING:
  		ar->scan_channel = ieee80211_get_channel(hw->wiphy, freq);
  
@@ -107,7 +127,29 @@
  	wiphy_unlock(ath12k_ar_to_hw(ar)->wiphy);
  }
  
-@@ -13748,6 +13749,14 @@
+@@ -5290,7 +5291,11 @@
+ 	 * arvif is already deleted. Alternatively, if the scan vdev is not
+ 	 * being used as an actual vdev, then do not delete it.
+ 	 */
+-	if (!arvif || arvif->is_started)
++	extern int nw_awdl_bridge_is_active(void);
++	if (!arvif || arvif->is_started ||
++	    (arvif->ahvif && arvif->ahvif->vif &&
++	     arvif->ahvif->vif->type == NL80211_IFTYPE_P2P_DEVICE &&
++	     nw_awdl_bridge_is_active()))
+ 		goto work_complete;
+ 
+ 	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "mac clean scan vdev (link id %u)",
+@@ -5510,7 +5515,7 @@
+ 	 /* Unset all non-scan links (0-14) of scan_links_map so that ffs() will
+ 	  * choose an available link among scan links (i.e link id >= 15)
+ 	  */
+-	if (!ahvif->links_map)
++	if (!ahvif->links_map && ahvif->vif->type != NL80211_IFTYPE_P2P_DEVICE)
+ 		return 0;
+ 	scan_links_map = ~ahvif->links_map & ATH12K_SCAN_LINKS_MASK;
+ 	if (scan_links_map)
+@@ -13748,6 +13753,14 @@
  	arg->dwell_time_passive = scan_time_msec;
  	arg->max_scan_time = scan_time_msec;
  	arg->scan_f_passive = 1;
@@ -122,7 +164,7 @@
  	arg->burst_duration = duration;
  
  	ret = ath12k_start_scan(ar, arg);
-@@ -14975,6 +14984,16 @@
+@@ -14975,6 +14988,16 @@
  	}
  }
  
@@ -139,7 +181,7 @@
  int ath12k_mac_register(struct ath12k_hw_group *ag)
  {
  	struct ath12k_hw *ah;
-@@ -14989,6 +15008,18 @@
+@@ -14989,6 +15012,18 @@
  			goto err;
  	}
  
@@ -158,7 +200,7 @@
  	return 0;
  
  err:
-@@ -15007,6 +15038,9 @@
+@@ -15007,6 +15042,9 @@
  {
  	struct ath12k_hw *ah;
  	int i;
@@ -170,7 +212,23 @@
  		ah = ath12k_ag_to_ah(ag, i);
 --- a/wifi7/hw.c
 +++ b/wifi7/hw.c
-@@ -834,7 +834,15 @@
+@@ -806,10 +806,13 @@
+ 			return;
+ 		}
+ 	} else {
+-		if (vif->type == NL80211_IFTYPE_P2P_DEVICE)
++		if (vif->type == NL80211_IFTYPE_P2P_DEVICE) {
+ 			link_id = ATH12K_FIRST_SCAN_LINK;
+-		else
++			if (!rcu_access_pointer(ahvif->link[link_id]))
++				link_id = 0;
++		} else {
+ 			link_id = 0;
++		}
+ 	}
+ 
+ 	arvif = rcu_dereference(ahvif->link[link_id]);
+@@ -834,7 +837,15 @@
  		is_mcast = is_multicast_ether_addr(eth->h_dest);
  
  		skb_cb->flags |= ATH12K_SKB_HW_80211_ENCAP;

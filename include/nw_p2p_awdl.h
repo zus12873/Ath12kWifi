@@ -326,6 +326,9 @@ struct nw_awdl_rx_slot {
 };
 
 struct nw_awdl_rx_stats {
+  uint32_t rx_mgmt_total;
+  uint32_t rx_mgmt_action;
+  uint32_t rx_apple_vendor;
   uint32_t rx_psf;
   uint32_t rx_mif;
   uint32_t rx_action;
