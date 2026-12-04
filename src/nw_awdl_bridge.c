@@ -90,6 +90,7 @@ struct nw_awdl_runtime {
   /* Bounded raw Action Frame TX ring (populated by nw_wifi_awdl_tx_action) */
   uint32_t af_tx_head, af_tx_tail, af_tx_count;
   struct nw_awdl_action_tx_slot af_tx_slots[NW_AWDL_ACTION_TX_RING_SLOTS];
+  bool tx_kick;
 
   /* Scratch buffers for worker frame synthesis (never on kernel stack) */
   uint8_t action_scratch[NW_AWDL_MAX_FRAME_LEN];
@@ -604,11 +605,14 @@ int nw_awdl_data_rx_hook(const uint8_t *frame, size_t len,
 
 void nw_awdl_bridge_init(void) {
   awdl_lock_ensure();
+  uint8_t *old_service_tlvs = NULL;
   lx_shared_spin_lock(&g_awdl_lock);
+  old_service_tlvs = g_awdl_cfg.service_tlvs;
   memset(&g_awdl_cfg, 0, sizeof(g_awdl_cfg));
   g_awdl_bt_coex_notified = 0;
   WRITE_ONCE(g_awdl_rt, NULL);
   lx_shared_spin_unlock(&g_awdl_lock);
+  if (old_service_tlvs) kfree(old_service_tlvs);
 }
 
 static void awdl_destroy_runtime(struct nw_awdl_runtime *rt) {
@@ -763,6 +767,7 @@ void nw_awdl_bridge_quiesce_p2p_device(unsigned reason) {
     lx_shared_spin_lock(&g_awdl_lock);
     rt->tx_head = rt->tx_tail = rt->tx_count = 0u;
     rt->af_tx_head = rt->af_tx_tail = rt->af_tx_count = 0u;
+    rt->tx_kick = false;
     lx_shared_spin_unlock(&g_awdl_lock);
   }
   awdl_hw_teardown_p2p_device(rt);
@@ -776,6 +781,13 @@ void nw_awdl_bridge_step(void) {
 
   uint64_t now_ms = lx_now_ms();
   struct nw_roc_engine *roc = nw_mainline_p2p_roc();
+
+  /* Clear one-shot TX kick at step entry so frames that cannot transmit yet
+   * (STA scan, ROC starting, idle/mismatched slot) let the worker sleep instead
+   * of busy-spinning at 100% CPU; concurrent enqueue re-arms tx_kick safely. */
+  lx_shared_spin_lock(&g_awdl_lock);
+  rt->tx_kick = false;
+  lx_shared_spin_unlock(&g_awdl_lock);
 
   /* 1. Drain latched ath12k WMI scan events into nw_roc_engine. */
   nw_awdl_bridge_drain_scan_events();
@@ -958,6 +970,7 @@ void nw_awdl_bridge_step(void) {
 
     if (can_tx_now && rt->p2p_started) {
       uint64_t tx_now_us = lx_now_ns() / 1000ULL;
+      bool transmitted_any = false;
       /* Emit PSF / MIF Action frames as due on scheduled AW slots. */
       if (slot_freq != 0u && target_freq == slot_freq) {
         if (send_psf && awdl_hw_roc_has_tx_margin(rt, target_freq, lx_now_ms())) {
@@ -1003,8 +1016,9 @@ void nw_awdl_bridge_step(void) {
         }
         lx_shared_spin_unlock(&g_awdl_lock);
         if (wrc == -ENOENT) break;
-        if (wrc == 0 && alen > 0) {
-          (void)awdl_hw_tx_raw_dot11(rt, target_freq, rt->action_scratch, alen);
+        if (wrc == 0 && alen > 0 &&
+            awdl_hw_tx_raw_dot11(rt, target_freq, rt->action_scratch, alen) == 0) {
+          transmitted_any = true;
         }
       }
 
@@ -1025,10 +1039,23 @@ void nw_awdl_bridge_step(void) {
           }
           lx_shared_spin_unlock(&g_awdl_lock);
           if (erc == -ENOENT) break;
-          if (erc == 0 && dlen > 0) {
-            (void)awdl_hw_tx_raw_dot11(rt, target_freq, rt->dot11_scratch, dlen);
+          if (erc == 0 && dlen > 0 &&
+              awdl_hw_tx_raw_dot11(rt, target_freq, rt->dot11_scratch, dlen) == 0) {
+            transmitted_any = true;
           }
         }
+      }
+
+      /* Re-arm immediate wakeup only when we made forward progress and still have
+       * drainable frames with remaining TX margin on the active ROC. */
+      if (transmitted_any && awdl_hw_roc_has_tx_margin(rt, target_freq, lx_now_ms())) {
+        lx_shared_spin_lock(&g_awdl_lock);
+        bool more_af = rt->af_tx_count > 0u &&
+                       (rt->af_tx_slots[rt->af_tx_head].freq_mhz == 0u ||
+                        rt->af_tx_slots[rt->af_tx_head].freq_mhz == target_freq);
+        bool more_data = (slot_freq != 0u && target_freq == slot_freq && rt->tx_count > 0u);
+        if (more_af || more_data) rt->tx_kick = true;
+        lx_shared_spin_unlock(&g_awdl_lock);
       }
     }
   }
@@ -1047,12 +1074,12 @@ unsigned nw_awdl_bridge_next_wait_ms(unsigned maximum) {
   bool rx_or_ctrl = g_awdl_cfg.dirty || g_awdl_cfg.sleep_quiesced ||
                     rt->rx_count > 0 || rt->scan_ev_foreign || rt->scan_ev_complete ||
                     nw_awdl_rx_ring_count(&rt->mgmt_rx) > 0;
-  bool tx_pending = rt->tx_count > 0 || rt->af_tx_count > 0;
+  bool tx_kick = rt->tx_kick;
   uint64_t gap_until = rt->offchan_gap_until_ms;
   bool enabled = rt->proto.enabled;
   lx_shared_spin_unlock(&g_awdl_lock);
   if (rx_or_ctrl) return 0u;
-  if (tx_pending && (gap_until == 0u || now_ms >= gap_until)) return 0u;
+  if (tx_kick && (gap_until == 0u || now_ms >= gap_until)) return 0u;
   if (!enabled) return maximum;
   unsigned wait = NW_AWDL_SLOT_MS < maximum ? NW_AWDL_SLOT_MS : maximum;
   if (gap_until > now_ms) {
@@ -1136,6 +1163,7 @@ int nw_wifi_awdl_tx(const uint8_t *eth, size_t len) {
   memcpy(slot->frame, eth, len);
   rt->tx_tail = (rt->tx_tail + 1u) % NW_AWDL_TX_RING_SLOTS;
   rt->tx_count++;
+  rt->tx_kick = true;
   lx_shared_spin_unlock(&g_awdl_lock);
   return 0;
 }
@@ -1177,6 +1205,7 @@ void nw_wifi_awdl_sleep_quiesce(void) {
     g_awdl_rt->proto.sync_enabled = false;
     g_awdl_rt->tx_head = g_awdl_rt->tx_tail = g_awdl_rt->tx_count = 0;
     g_awdl_rt->af_tx_head = g_awdl_rt->af_tx_tail = g_awdl_rt->af_tx_count = 0;
+    g_awdl_rt->tx_kick = false;
   }
   lx_shared_spin_unlock(&g_awdl_lock);
   awdl_notify_bt_coex(0);
@@ -1222,6 +1251,7 @@ int nw_wifi_awdl_tx_action(const uint8_t *dst_mac, uint32_t freq_mhz,
   memcpy(slot->body, action_body, len);
   rt->af_tx_tail = (rt->af_tx_tail + 1u) % NW_AWDL_ACTION_TX_RING_SLOTS;
   rt->af_tx_count++;
+  rt->tx_kick = true;
   lx_shared_spin_unlock(&g_awdl_lock);
   return 0;
 }

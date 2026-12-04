@@ -735,15 +735,23 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   mock_roc_defer_ready = true;
   nw_mainline_run();
   assert(p2p_roc.state == NW_ROC_STARTING);
+  /* Audit regression (busy-spin): queueing AF while ROC is STARTING wakes once
+   * (next_wait == 0), then after nw_mainline_run() cannot TX yet, next_wait MUST
+   * be > 0 so the kernel Wi-Fi worker sleeps in msiWait() instead of spinning! */
+  body[6] = 0x02u;
+  assert(nw_wifi_awdl_tx_action(peer_mac, 5220u, body, sizeof(body)) == 0);
+  assert(nw_awdl_bridge_next_wait_ms(1000u) == 0u);
+  nw_mainline_run();
+  assert(p2p_roc.state == NW_ROC_STARTING);
+  assert(nw_awdl_bridge_next_wait_ms(1000u) > 0u);
+
   ticks += 25u; /* 25 ms async channel-switch latency */
   nw_awdl_scan_event_hook(5220u, 1, 0, 0);
   mock_roc_defer_ready = false;
-  /* Validate nw_wifi_awdl_tx_action rejections & 8-slot cap + framing */
+  /* Validate nw_wifi_awdl_tx_action rejections & framing once ROC is ready */
   assert(nw_wifi_awdl_tx_action(peer_mac, 5220u, NULL, 16u) == -EINVAL);
   assert(nw_wifi_awdl_tx_action(peer_mac, 9999u, body, sizeof(body)) == -EINVAL);
-  body[6] = 0x02u;
   unsigned af_tx_before = tx_action_frames;
-  assert(nw_wifi_awdl_tx_action(peer_mac, 5220u, body, sizeof(body)) == 0);
   nw_mainline_run();
   assert(tx_action_frames > af_tx_before);
   assert(last_tx_len == NW_IEEE80211_HDR_LEN + sizeof(body));
@@ -752,6 +760,34 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   assert(memcmp(last_tx_frame + 10, st.self_mac, 6u) == 0);
   assert(memcmp(last_tx_frame + 16, nw_awdl_default_bssid, 6u) == 0);
   assert(memcmp(last_tx_frame + 24, body, sizeof(body)) == 0);
+
+  /* Audit regression (mismatched channel busy-spin): queued AF for ch 6 (2437 MHz)
+   * while active slot is 5220 MHz cannot TX now -> next_wait MUST be > 0! */
+  assert(nw_wifi_awdl_tx_action(peer_mac, 2437u, body, sizeof(body)) == 0);
+  nw_mainline_run();
+  assert(nw_awdl_bridge_next_wait_ms(1000u) > 0u);
+  /* Clear mismatched AF via sleep quiesce and re-enable cleanly */
+  nw_wifi_awdl_sleep_quiesce();
+  nw_mainline_run();
+  assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, NULL) == 0);
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+
+  /* Audit regression (STA scan busy-spin): queued AWDL data while STA is scanning
+   * cannot TX -> next_wait MUST be > 0 after stepping! */
+  assert(!nw_wifi_scan(NULL, 0));
+  u8 dummy_eth[60];
+  memset(dummy_eth, 0, sizeof(dummy_eth));
+  dummy_eth[0] = 0x33; dummy_eth[1] = 0x33; dummy_eth[12] = 0x86; dummy_eth[13] = 0xdd;
+  assert(nw_wifi_awdl_tx(dummy_eth, sizeof(dummy_eth)) == 0);
+  nw_mainline_run();
+  assert(nw_awdl_bridge_next_wait_ms(1000u) > 0u);
+  event(NW_CONTROL_SCAN_DONE, 0, NULL);
+  ticks += 100u; /* let baseline gap elapse so held AWDL data drains cleanly */
+  nw_mainline_run();
+  nw_wifi_awdl_status_get(&st);
+  assert(st.tx_data == 1u);
 
   /* Test 8-slot bounded action TX queue cap while ROC is IDLE/held */
   if (hw_roc_running) simulate_hw_roc_expire();
@@ -796,10 +832,11 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end + 1u && p2p_roc.state == NW_ROC_ON_CHANNEL);
 
-  /* Clean teardown: clear service TLVs, disable AWDL, disconnect STA, clear events. */
-  assert(nw_wifi_awdl_set_service_tlvs(NULL, 0u) == 0);
+  /* Clean teardown + audit regression (re-init must free existing service_tlvs without leaking). */
   assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
   nw_mainline_run();
+  assert(nw_wifi_awdl_set_service_tlvs(svc_tlvs, sizeof(svc_tlvs)) == 0);
+  nw_awdl_bridge_init();
   nw_wifi_awdl_set_events(NULL);
   nw_wifi_disconnect();
   nw_mainline_run();

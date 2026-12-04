@@ -100,6 +100,7 @@ for needle in (
     "awdl_offchan_roc_gap_ms",
     "int nw_wifi_awdl_tx_action(",
     "int nw_wifi_awdl_set_service_tlvs(",
+    "rt->tx_kick = false;",
 ):
     if needle not in bridge_src:
         raise SystemExit(f"FAIL: src/nw_awdl_bridge.c missing required invariant: {needle}")
