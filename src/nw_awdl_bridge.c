@@ -92,6 +92,12 @@ struct nw_awdl_runtime {
   uint32_t tx_submit_ok, tx_submit_err;
   uint32_t tx_compl_ok, tx_compl_err, tx_compl_last_status;
   uint32_t mon_ppdu, mon_mpdu;
+  /* Monitor-path diagnostics (nw_awdl_mon_dbg): [0..19] counters, [20..31] last values. */
+  uint32_t mon_dbg[32];
+  /* RXDMA ring selection variant under test (kern.unixnu_awdl_rxcfg); reverts to 0 at expiry. */
+  int rxcfg;
+  bool rxcfg_dirty;
+  uint64_t rxcfg_expire_ms;
   uint64_t last_diag_log_ms;
 
   /* Bounded data RX ring (populated by nw_awdl_data_rx_hook, drained on worker) */
@@ -667,6 +673,36 @@ void nw_awdl_mon_stat_hook(uint32_t ppdu, uint32_t mpdu) {
   if (mpdu) __atomic_fetch_add(&rt->mon_mpdu, mpdu, __ATOMIC_RELAXED);
 }
 
+void nw_awdl_mon_dbg(uint32_t idx, uint32_t val) {
+  struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+  if (!rt || idx >= 32u) return;
+  if (idx < 20u) __atomic_fetch_add(&rt->mon_dbg[idx], val, __ATOMIC_RELAXED);
+  else __atomic_store_n(&rt->mon_dbg[idx], val, __ATOMIC_RELAXED);
+}
+
+int nw_awdl_rxcfg_variant(void) {
+  struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+  return rt ? READ_ONCE(rt->rxcfg) : 0;
+}
+
+int nw_awdl_diag_rxcfg(int set, int value) {
+  if (!g_awdl_lock_init) return -ENOENT;
+  if (set && (value < 0 || value > NW_AWDL_RXCFG_MAX)) return -EINVAL;
+  int cur = -ENOENT;
+  lx_shared_spin_lock(&g_awdl_lock);
+  struct nw_awdl_runtime *rt = g_awdl_rt;
+  if (rt) {
+    if (set) {
+      rt->rxcfg = value;
+      rt->rxcfg_expire_ms = lx_now_ms() + NW_AWDL_RXCFG_HOLD_MS;
+      rt->rxcfg_dirty = true;
+    }
+    cur = rt->rxcfg;
+  }
+  lx_shared_spin_unlock(&g_awdl_lock);
+  return cur;
+}
+
 int nw_awdl_data_rx_hook(const uint8_t *frame, size_t len,
                          uint32_t freq_mhz, int8_t rssi_dbm) {
   (void)freq_mhz;
@@ -1064,6 +1100,17 @@ void nw_awdl_bridge_step(void) {
       state_cb = g_awdl_events.state_changed;
     }
   }
+  bool rxcfg_reapply = false;
+  int rxcfg_now = rt->rxcfg;
+  if (rt->rxcfg != 0 && now_ms >= rt->rxcfg_expire_ms) {
+    rt->rxcfg = 0;
+    rt->rxcfg_dirty = true;
+    rxcfg_now = 0;
+  }
+  if (rt->rxcfg_dirty) {
+    rt->rxcfg_dirty = false;
+    rxcfg_reapply = true;
+  }
   if (rt->proto.enabled && now_ms >= rt->last_diag_log_ms &&
       (now_ms - rt->last_diag_log_ms) >= NW_AWDL_DIAG_INTERVAL_MS) {
     rt->last_diag_log_ms = now_ms;
@@ -1095,6 +1142,18 @@ void nw_awdl_bridge_step(void) {
            d_tx_cok, d_tx_cerr,
            d_tx_psf, d_rx_psf, d_tx_mif, d_rx_mif, d_tx_data, d_rx_data,
            d_mgmt_tot, d_mgmt_act, d_mgmt_apl, d_mon_ppdu, d_mon_mpdu);
+    uint32_t m[32];
+    for (unsigned i = 0; i < 32u; i++) m[i] = __atomic_load_n(&rt->mon_dbg[i], __ATOMIC_RELAXED);
+    lx_log(6, "awdl: md1 pk=%u z=%u du=%u nm=%u ns=%u bm=%u ho=%u dr=%u pa=%u sk=%u br=%u",
+           m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10]);
+    lx_log(6, "awdl: md2 dv=%u a=%u d=%u o=%u rj=%u ss=%u hp=%u tp=%u c=%d",
+           m[11], m[12], m[13], m[14], m[15], m[16], m[23], m[24], rxcfg_now);
+    lx_log(6, "awdl: md3 mp=%x sp=%x ec=%u dc=%u pr=%u fl=%u",
+           m[20], m[21], m[22], m[25], m[26], m[27]);
+  }
+  if (rxcfg_reapply) {
+    rt->rx_filter_mode = -1;
+    lx_log(6, "awdl: rxcfg %d", rxcfg_now);
   }
   /* WCN7850 3-mode RXDMA filter:
    *   mode 1 (peer_count == 0): FP data + FP/MD/MO ACTION & ACTION_NOACK only (zero data flood)

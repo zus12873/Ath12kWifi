@@ -38,6 +38,13 @@ void nw_awdl_scan_event_hook(uint32_t freq_mhz, int is_foreign_chan,
                              int is_completed, int is_error);
 void nw_awdl_mgmt_tx_compl_hook(uint32_t status);
 void nw_awdl_mon_stat_hook(uint32_t ppdu, uint32_t mpdu);
+void nw_awdl_mon_dbg(uint32_t idx, uint32_t val);
+int nw_awdl_rxcfg_variant(void);
+/* Diagnostic RXDMA ring selection variant: set=0 reads, set=1 writes value (0..NW_AWDL_RXCFG_MAX);
+ * a non-zero variant reverts to 0 after NW_AWDL_RXCFG_HOLD_MS. Returns the variant or -errno. */
+int nw_awdl_diag_rxcfg(int set, int value);
+#define NW_AWDL_RXCFG_MAX 3
+#define NW_AWDL_RXCFG_HOLD_MS 60000u
 int nw_awdl_data_rx_hook(const uint8_t *frame, size_t len,
                          uint32_t freq_mhz, int8_t rssi_dbm);
 
