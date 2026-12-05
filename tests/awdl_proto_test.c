@@ -182,9 +182,9 @@ static void test_schedule_escalation_and_ch6_coex(void) {
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 3u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 9u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
-  /* 17 ms in is AW 1 of slot 0 (4 AWs = 64 TU per slot); slots 0..3 are all ch 149, so the dwell is the rest
-   * of slot 0 (3 AWs - 616 us = 48 ms) plus 3 whole slots (3 x 65 ms) = 243 ms (bounded in [20, 256] ms). */
-  CHECK(nw_awdl_proto_consecutive_slot_dwell_ms(&p, 17u) == 243u);
+  /* 17 ms in is AW 1 of slot 0 (4 AWs = 64 TU per slot): the dwell is the rest of slot 0, 3 AWs - 616 us,
+   * rounded up to 49 ms (bounded in [20, 66] ms; the next ch 149 slots get their own ROC). */
+  CHECK(nw_awdl_proto_consecutive_slot_dwell_ms(&p, 17u) == 49u);
 
   /* After 2000 ms hold expires, reverts cleanly to CN idle schedule. */
   CHECK(!nw_awdl_proto_is_escalated(&p, 2101u));

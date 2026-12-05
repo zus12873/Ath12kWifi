@@ -424,8 +424,8 @@ uint32_t nw_awdl_proto_current_freq_mhz(const struct nw_awdl_proto *proto, uint6
   return nw_awdl_proto_slot_freq_mhz(proto, nw_awdl_proto_slot_at(proto, now_ms * 1000ULL), now_ms);
 }
 
-/* Time left on the current slot's channel: the rest of this 64 TU slot plus up to 3 following slots on the
- * same channel, bounded to [20, 256] ms. */
+/* Time left on the current slot's channel: the rest of this 64 TU slot, bounded to [20, 66] ms. Following
+ * slots on the same channel get their own ROC after the STA gap, so en0 keeps its share of the radio. */
 uint32_t nw_awdl_proto_consecutive_slot_dwell_ms(const struct nw_awdl_proto *proto, uint64_t now_ms) {
   if (!proto || !proto->enabled) return 0u;
   uint64_t now_us = now_ms * 1000ULL;
@@ -437,13 +437,9 @@ uint32_t nw_awdl_proto_consecutive_slot_dwell_ms(const struct nw_awdl_proto *pro
   uint64_t delta_us = (now_us >= proto->aw_epoch_us) ? (now_us - proto->aw_epoch_us) : 0ULL;
   uint64_t into_aw_us = delta_us % NW_AWDL_AW_US;
   uint64_t left_us = (uint64_t)(NW_AWDL_SLOT_AWS - (aw % NW_AWDL_SLOT_AWS)) * NW_AWDL_AW_US - into_aw_us;
-  uint32_t run = 1u;
-  while (run < 4u && seq[(slot + run) % NW_AWDL_CHANSEQ_LEN] == ch) {
-    run++;
-  }
-  uint64_t dwell = left_us / 1000ULL + (uint64_t)(run - 1u) * (NW_AWDL_SLOT_US / 1000u);
+  uint64_t dwell = (left_us + 999u) / 1000ULL;
   if (dwell < 20u) dwell = 20u;
-  if (dwell > 256u) dwell = 256u;
+  if (dwell > NW_AWDL_SLOT_US / 1000u + 1u) dwell = NW_AWDL_SLOT_US / 1000u + 1u;
   return (uint32_t)dwell;
 }
 
@@ -781,7 +777,9 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
       for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
         uint8_t ch = best_peer->chanseq[i];
         uint32_t freq = ch ? nw_awdl_chan_to_freq(ch) : 0u;
-        if (freq == 0u || !nw_awdl_is_supported_channel(freq)) continue;
+        /* Social channels only: a Mac lists its own infrastructure channel in its sequence (e.g. 2.4 GHz ch 4),
+         * and following it would take the radio off en0 for no AWDL gain. */
+        if (freq == 0u || !nw_awdl_is_supported_channel(freq) || !nw_awdl_is_social_channel(freq)) continue;
         if (freq >= 5180u && pref_5g == 0u) pref_5g = freq;
         if (active_used < 12u) {
           adopted_active[i] = ch;
@@ -792,7 +790,7 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
       for (size_t q = 0; q < NW_AWDL_CHANSEQ_LEN && idle_used < 4u; q += 4u) {
         uint8_t ch = best_peer->chanseq[q];
         uint32_t freq = ch ? nw_awdl_chan_to_freq(ch) : 0u;
-        if (freq != 0u && nw_awdl_is_supported_channel(freq)) {
+        if (freq != 0u && nw_awdl_is_supported_channel(freq) && nw_awdl_is_social_channel(freq)) {
           adopted_idle[q] = ch;
           idle_used++;
         }
