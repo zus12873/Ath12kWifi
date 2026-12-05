@@ -842,6 +842,84 @@ static void test_aw_clock_follows_parent(void) {
   CHECK(slave.stats.resync_count == resyncs);
 }
 
+/* Diagnostics for unicast timing: where a peer is by its own sequence at our slot clock, how far into the 64 TU slot
+ * we are, whether received frames land in the slot the sender's sequence puts on that channel (slot shift -2..+2,
+ * measured before any resync), and the signed drift each parent frame shows against our clock. */
+static void test_slot_alignment_diagnostics(void) {
+  const uint8_t master_mac[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x99};
+  const uint8_t slave_mac[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x01};
+  const uint8_t other_mac[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x55};
+  struct nw_awdl_proto master, slave;
+  CHECK(nw_awdl_proto_init(&master, master_mac, 0u) == 0);
+  CHECK(nw_awdl_proto_init(&slave, slave_mac, 0u) == 0);
+  nw_awdl_proto_set_enabled(&master, true, NW_AWDL_OPER_MODE_AUTO, 0u);
+  nw_awdl_proto_set_enabled(&slave, true, NW_AWDL_OPER_MODE_AUTO, 333u);
+  master.election.self_metric = 500u;
+  master.election.master_metric = 500u;
+  master.aw_epoch_us = 2000000ULL; /* AW n starts at 2 000 000 + (n - 1000) * 16384 us */
+  master.aw_base = 1000u;
+  /* The master is on ch 149 in slots 0 and 10 and on ch 6 in slot 8. AW 1000 is in slot (1000 / 4) % 16 = 10. */
+  uint16_t seq[16] = {0};
+  seq[0] = 5745u;
+  seq[8] = 2437u;
+  seq[10] = 5745u;
+  CHECK(nw_awdl_proto_set_chanseq_mhz(&master, seq, 16u) == 0);
+#define AW_START(n) (2000000ULL + ((uint64_t)(n) - 1000u) * 16384ULL)
+
+  /* Offset into the current 64 TU slot by the master's own clock. */
+  CHECK(nw_awdl_proto_slot_offset_us(&master, AW_START(1000) + 5000u) == 5000u);
+  CHECK(nw_awdl_proto_slot_offset_us(&master, AW_START(1002) + 100u) == 2u * 16384u + 100u);
+  CHECK(nw_awdl_proto_slot_offset_us(&master, AW_START(1004)) == 0u);
+
+  /* Sync the slave to the master, then clear the counters the first (unsynced) frame touched. */
+  uint8_t frame[NW_AWDL_MAX_FRAME_LEN];
+  size_t flen = 0;
+  struct nw_awdl_rx_meta meta;
+  uint64_t tx = AW_START(1003) + 5000u;
+  CHECK(nw_awdl_proto_build_psf(&master, tx, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, tx + 700u, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (tx + 700u) / 1000u) == 0);
+  CHECK(!nw_awdl_proto_is_master(&slave));
+  memset(slave.stats.rx_align, 0, sizeof(slave.stats.rx_align));
+  memset(slave.stats.rx_slotq, 0, sizeof(slave.stats.rx_slotq));
+  slave.stats.rx_align_n = 0u;
+  slave.stats.resync_over_8ms = 0u;
+  slave.stats.resync_max_abs_us = 0u;
+
+  /* In phase: a PSF 8 ms into AW 1064 (slot 10, ch 149) heard 400 us later matches at shift 0, first quarter. */
+  tx = AW_START(1064) + 8000u;
+  CHECK(nw_awdl_proto_build_psf(&master, tx, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, tx + 400u, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (tx + 400u) / 1000u) == 0);
+  CHECK(slave.stats.rx_align_n == 1u);
+  CHECK(slave.stats.rx_align[2] == 1u);                         /* shift 0 */
+  CHECK(slave.stats.rx_align[1] == 0u && slave.stats.rx_align[3] == 0u);
+  CHECK(slave.stats.rx_slotq[0] == 1u);
+  CHECK(slave.stats.resync_last_diff_us > -2048 && slave.stats.resync_last_diff_us < 2048);
+  CHECK(slave.stats.resync_over_8ms == 0u);
+
+  /* Where the master is by its own sequence, read at the slave's clock. */
+  CHECK(nw_awdl_proto_peer_chan_at(&slave, master_mac, AW_START(1064) + 20000u) == 149u); /* slot 10 */
+  CHECK(nw_awdl_proto_peer_chan_at(&slave, master_mac, AW_START(1068) + 20000u) == 0u);   /* slot 11 */
+  CHECK(nw_awdl_proto_peer_chan_at(&slave, master_mac, AW_START(1056) + 20000u) == 6u);   /* slot 8 */
+  CHECK(nw_awdl_proto_peer_chan_at(&slave, other_mac, AW_START(1064) + 20000u) == 0u);    /* unknown peer */
+
+  /* Heard one slot late (as if our RX time stamp lagged 64 TU): shift 0 says slot 11 (off), shift -1 matches,
+   * and the parent's drift shows about +4 AWs. */
+  tx = AW_START(1128) + 3000u; /* slot 10 again */
+  CHECK(nw_awdl_proto_build_psf(&master, tx, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, tx + 4u * 16384u, &meta) ==
+        NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (tx + 4u * 16384u) / 1000u) == 0);
+  CHECK(slave.stats.rx_align_n == 2u);
+  CHECK(slave.stats.rx_align[2] == 1u);
+  CHECK(slave.stats.rx_align[1] == 1u);                         /* shift -1 */
+  CHECK(slave.stats.resync_last_diff_us > 4 * 16384 - 2048 && slave.stats.resync_last_diff_us < 4 * 16384 + 2048);
+  CHECK(slave.stats.resync_over_8ms == 1u);
+  CHECK(slave.stats.resync_max_abs_us >= 4u * 16384u - 2048u);
+#undef AW_START
+}
+
 /* MIF ARPA TLV: flags 0x03, one label (host name), DNS compression pointer 0xC00C; omit_arpa leaves it out. */
 static const uint8_t *find_meta_tlv(const uint8_t *frame, const struct nw_awdl_rx_meta *meta, uint8_t type, uint16_t *len) {
   size_t pos = meta->tlv_offset, end = (size_t)meta->tlv_offset + meta->tlv_len;
@@ -985,6 +1063,7 @@ int main(void) {
   test_custom_chanseq_slot0_never_empty();
   test_service_tlvs_carry_the_arpa_host();
   test_ht_caps_tlv();
+  test_slot_alignment_diagnostics();
   test_mif_arpa_tlv();
   printf("PASS: awdl_proto_test (%d checks)\n", g_checks);
   return 0;

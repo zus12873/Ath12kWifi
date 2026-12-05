@@ -491,6 +491,39 @@ uint32_t nw_awdl_proto_consecutive_slot_dwell_ms(const struct nw_awdl_proto *pro
   return (uint32_t)dwell;
 }
 
+uint32_t nw_awdl_proto_slot_offset_us(const struct nw_awdl_proto *proto, uint64_t now_us) {
+  if (!proto) return 0u;
+  uint64_t delta_us = (now_us >= proto->aw_epoch_us) ? (now_us - proto->aw_epoch_us) : 0ULL;
+  uint64_t aw = (uint64_t)proto->aw_base + delta_us / NW_AWDL_AW_US;
+  return (uint32_t)((aw % NW_AWDL_SLOT_AWS) * NW_AWDL_AW_US + delta_us % NW_AWDL_AW_US);
+}
+
+uint8_t nw_awdl_proto_peer_chan_at(const struct nw_awdl_proto *proto, const uint8_t mac[6], uint64_t now_us) {
+  if (!proto || !mac) return 0u;
+  for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
+    const struct nw_awdl_peer *p = &proto->peers[i];
+    if (!p->in_use || !p->has_chanseq || memcmp(p->mac, mac, 6u) != 0) continue;
+    return p->chanseq[nw_awdl_proto_slot_at(proto, now_us)];
+  }
+  return 0u;
+}
+
+/* Which of our slots (current one +-2) the sender's own sequence puts on the channel this frame arrived on. */
+static void note_rx_alignment(struct nw_awdl_proto *proto, const struct nw_awdl_peer *peer,
+                              const struct nw_awdl_rx_meta *meta) {
+  if (!peer->has_chanseq || meta->rx_ts_us == 0u) return;
+  uint8_t ch = nw_awdl_freq_to_chan(meta->freq_mhz);
+  if (ch == 0u) return;
+  uint8_t s = nw_awdl_proto_slot_at(proto, meta->rx_ts_us);
+  for (int k = -2; k <= 2; ++k) {
+    uint8_t idx = (uint8_t)(((int)s + (int)NW_AWDL_CHANSEQ_LEN + k) % (int)NW_AWDL_CHANSEQ_LEN);
+    if (peer->chanseq[idx] == ch) proto->stats.rx_align[k + 2]++;
+  }
+  proto->stats.rx_align_n++;
+  uint32_t q = nw_awdl_proto_slot_offset_us(proto, meta->rx_ts_us) / NW_AWDL_AW_US;
+  if (q < 4u) proto->stats.rx_slotq[q]++;
+}
+
 bool nw_awdl_proto_ch6_active(const struct nw_awdl_proto *proto, uint64_t now_ms) {
   if (!proto || !proto->enabled) return false;
   if (proto->current_slot_freq_mhz == NW_AWDL_SOCIAL_CH_6_MHZ) return true;
@@ -791,6 +824,13 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
       int64_t diff = (our_pos - their_pos) % wrap;
       if (diff < 0) diff += wrap;
       if (diff > wrap / 2) diff -= wrap;
+      if (!parent_changed && best_peer->last_rx_ts_us != proto->last_diff_rx_ts_us) {
+        proto->last_diff_rx_ts_us = best_peer->last_rx_ts_us;
+        proto->stats.resync_last_diff_us = (int32_t)diff;
+        uint32_t mag = (uint32_t)(diff < 0 ? -diff : diff);
+        if (mag > proto->stats.resync_max_abs_us) proto->stats.resync_max_abs_us = mag;
+        if (mag > 8192u) proto->stats.resync_over_8ms++;
+      }
       if (diff < 0) diff = -diff;
       if (parent_changed || diff > (int64_t)NW_AWDL_RESYNC_HYSTERESIS_US) {
         proto->aw_epoch_us = aw_start_us;
@@ -930,6 +970,7 @@ int nw_awdl_proto_ingest_rx(struct nw_awdl_proto *proto, const struct nw_awdl_rx
   peer->last_phy_tx_us = meta->phy_tx_time_us;
   peer->last_target_tx_us = meta->target_tx_time_us;
   parse_peer_tlvs(peer, frame + meta->tlv_offset, meta->tlv_len);
+  note_rx_alignment(proto, peer, meta);
   if (peer->has_sync) {
     uint16_t next_aw = (uint16_t)(peer->aw_seq + 1u);
     proto->stats.last_rx_aw_seq = peer->aw_seq;

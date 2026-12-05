@@ -180,6 +180,17 @@ struct nw_awdl_proto_stats {
   uint8_t last_rx_c4;
   uint8_t last_rx_c1;
   uint8_t last_rx_our_ch;
+  /* Slot alignment of received PSF/MIF frames, read with our slot clock before any resync: rx_align[k + 2] counts
+   * frames whose channel the sender's own sequence puts in our slot + k (k = -2..+2); rx_slotq counts the AW of our
+   * 64 TU slot each frame arrived in. A sender in step with us shows up at k = 0. */
+  uint32_t rx_align[5];
+  uint32_t rx_align_n;
+  uint32_t rx_slotq[4];
+  /* Sync parent drift per fresh parent frame (same parent): our AW position minus the parent's, signed (positive
+   * when our clock runs ahead or the RX time stamp is late), the largest magnitude, and how many exceeded 8 ms. */
+  int32_t resync_last_diff_us;
+  uint32_t resync_max_abs_us;
+  uint32_t resync_over_8ms;
 };
 
 struct nw_awdl_proto {
@@ -207,6 +218,7 @@ struct nw_awdl_proto {
   uint32_t configured_5g_freq_mhz;
   uint32_t current_slot_freq_mhz;
   uint64_t aw_epoch_us;  /* host time at which AW number aw_base started */
+  uint64_t last_diff_rx_ts_us; /* RX time of the parent frame last counted in the resync drift stats */
   uint16_t aw_base;
   uint64_t last_psf_ms;
   uint64_t last_mif_ms;
@@ -244,6 +256,10 @@ uint64_t nw_awdl_proto_aw_index(const struct nw_awdl_proto *proto, uint64_t now_
 uint8_t nw_awdl_proto_slot_at(const struct nw_awdl_proto *proto, uint64_t now_us);
 uint32_t nw_awdl_proto_current_freq_mhz(const struct nw_awdl_proto *proto, uint64_t now_ms);
 uint32_t nw_awdl_proto_consecutive_slot_dwell_ms(const struct nw_awdl_proto *proto, uint64_t now_ms);
+/* Microseconds into the current 64 TU slot at host time now_us (0..65535). */
+uint32_t nw_awdl_proto_slot_offset_us(const struct nw_awdl_proto *proto, uint64_t now_us);
+/* Channel (IEEE number) the peer's own sequence puts in our slot at now_us; 0 when unknown or off. */
+uint8_t nw_awdl_proto_peer_chan_at(const struct nw_awdl_proto *proto, const uint8_t mac[6], uint64_t now_us);
 bool nw_awdl_proto_ch6_active(const struct nw_awdl_proto *proto, uint64_t now_ms);
 
 /* Inspect outgoing Ethernet/IPv6 frame; escalates to 5 GHz data slots on TCP SYN,
