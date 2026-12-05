@@ -91,11 +91,20 @@ static void test_election_tie_breakers_and_rssi_gate(void) {
   CHECK(self_p.stats.resync_count == resync_before);
   CHECK(self_p.stats.resync_suppressed == supp_before + 1u);
 
-  /* Large drift (> 1536 us) must trigger resync. */
+  /* A frame stamped 5 ms late (> 1536 us) alone must not move the clock: host RX stamps are only ever late. */
   CHECK(nw_awdl_proto_build_psf(&peer_p, 1100000ULL, frame, sizeof(frame), &flen) == 0);
   CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_6_MHZ, -50,
                                   1105000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
   CHECK(nw_awdl_proto_ingest_rx(&self_p, &meta, frame, flen, 1105u) == 0);
+  CHECK(self_p.stats.resync_count == resync_before);
+  CHECK(self_p.stats.resync_late_held == 1u);
+
+  /* A frame showing we lag (> 1536 us) resyncs at once. */
+  self_p.aw_epoch_us += 5000u;
+  CHECK(nw_awdl_proto_build_psf(&peer_p, 1150000ULL, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_6_MHZ, -50,
+                                  1150300ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&self_p, &meta, frame, flen, 1150u) == 0);
   CHECK(self_p.stats.resync_count == resync_before + 1u);
 
   /* Expire both peers after > 5000 ms -> self reverts cleanly to master. */
@@ -842,6 +851,86 @@ static void test_aw_clock_follows_parent(void) {
   CHECK(slave.stats.resync_count == resyncs);
 }
 
+/* Our AW position (us) at host time t, for comparing two clocks. */
+static int64_t clock_pos_us(const struct nw_awdl_proto *p, uint64_t t) {
+  return (int64_t)p->aw_base * (int64_t)NW_AWDL_AW_US + (int64_t)t - (int64_t)p->aw_epoch_us;
+}
+
+/* Minimum-delay clock filter: host RX stamps are only ever late (ring processing delay up to hundreds of ms on
+ * hardware, cd88ai). A frame showing we lag resyncs at once; frames showing we run ahead move the clock only when
+ * every fresh parent frame for 3 s / 8 frames says so, and then by the smallest such drift. */
+static void test_clock_min_delay_filter(void) {
+  const uint8_t master_mac[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x99};
+  const uint8_t slave_mac[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x01};
+  struct nw_awdl_proto master, slave;
+  CHECK(nw_awdl_proto_init(&master, master_mac, 0u) == 0);
+  CHECK(nw_awdl_proto_init(&slave, slave_mac, 0u) == 0);
+  nw_awdl_proto_set_enabled(&master, true, NW_AWDL_OPER_MODE_AUTO, 0u);
+  nw_awdl_proto_set_enabled(&slave, true, NW_AWDL_OPER_MODE_AUTO, 333u);
+  master.election.self_metric = 500u;
+  master.election.master_metric = 500u;
+  master.aw_epoch_us = 2000000ULL;
+  master.aw_base = 1000u;
+  uint8_t frame[NW_AWDL_MAX_FRAME_LEN];
+  size_t flen = 0;
+  struct nw_awdl_rx_meta meta;
+#define FEED(tx_us, late_us)                                                                                   \
+  do {                                                                                                         \
+    CHECK(nw_awdl_proto_build_psf(&master, (tx_us), frame, sizeof(frame), &flen) == 0);                        \
+    CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, (tx_us) + (late_us), &meta) == \
+          NW_MGMT_RX_AWDL_PSF);                                                                                \
+    CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, ((tx_us) + (late_us)) / 1000u) == 0);            \
+  } while (0)
+
+  /* First frame from the parent: adopt its timeline. */
+  uint64_t t = 2000000ULL + 3u * 16384u + 5000u;
+  FEED(t, 300u);
+  CHECK(!nw_awdl_proto_is_master(&slave));
+  int64_t off = clock_pos_us(&slave, t) - clock_pos_us(&master, t);
+  CHECK(off > -2048 && off < 2048);
+
+  /* 4 s of frames every ~131 ms, mostly 5..400 ms late but every fourth one prompt: the clock never moves. */
+  uint32_t rs = slave.stats.resync_count;
+  static const uint32_t late[8] = {9000u, 400000u, 5000u, 300u, 120000u, 30000u, 7000u, 500u};
+  for (unsigned i = 0; i < 32u; ++i) {
+    t += 8u * 16384u;
+    FEED(t + 2000u, late[i % 8u]);
+  }
+  CHECK(slave.stats.resync_count == rs);
+  CHECK(slave.stats.resync_late_held >= 20u);
+  off = clock_pos_us(&slave, t) - clock_pos_us(&master, t);
+  CHECK(off > -2048 && off < 2048);
+
+  /* We lag by 6 ms (as after adopting a late frame): the next prompt frame corrects it at once. */
+  slave.aw_epoch_us += 6000u;
+  t += 8u * 16384u;
+  FEED(t + 2000u, 300u);
+  CHECK(slave.stats.resync_count == rs + 1u);
+  off = clock_pos_us(&slave, t) - clock_pos_us(&master, t);
+  CHECK(off > -2048 && off < 2048);
+
+  /* The parent's timeline steps back by 10 ms, so we now run ahead: frames, prompt or not, all say so. The clock
+   * holds for the first 3 s, then moves back by the smallest drift seen and is in step again. */
+  master.aw_epoch_us += 10000u;
+  uint64_t step_start = t;
+  uint32_t shifts = slave.stats.resync_ahead_shift;
+  while (t - step_start < 2800000ULL) {
+    t += 8u * 16384u;
+    FEED(t + 2000u, (t / 16384u) % 3u == 0u ? 300u : 4000u);
+  }
+  CHECK(slave.stats.resync_ahead_shift == shifts);
+  off = clock_pos_us(&slave, t) - clock_pos_us(&master, t);
+  CHECK(off > 8000 && off < 12000);
+  for (unsigned i = 0; i < 6u; ++i) {
+    t += 8u * 16384u;
+    FEED(t + 2000u, 300u);
+  }
+  CHECK(slave.stats.resync_ahead_shift == shifts + 1u);
+  off = clock_pos_us(&slave, t) - clock_pos_us(&master, t);
+  CHECK(off > -2048 && off < 2048);
+#undef FEED
+}
+
 /* Diagnostics for unicast timing: where a peer is by its own sequence at our slot clock, how far into the 64 TU slot
  * we are, whether received frames land in the slot the sender's sequence puts on that channel (slot shift -2..+2,
  * measured before any resync), and the signed drift each parent frame shows against our clock. */
@@ -1064,6 +1153,7 @@ int main(void) {
   test_service_tlvs_carry_the_arpa_host();
   test_ht_caps_tlv();
   test_slot_alignment_diagnostics();
+  test_clock_min_delay_filter();
   test_mif_arpa_tlv();
   printf("PASS: awdl_proto_test (%d checks)\n", g_checks);
   return 0;

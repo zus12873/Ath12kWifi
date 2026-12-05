@@ -34,6 +34,8 @@ extern "C" {
 #define NW_AWDL_PSF_PERIOD_MS            110u     /* Periodic Sync Frame cadence */
 #define NW_AWDL_MIF_PERIOD_MS            16u      /* Master Indication Frame cadence */
 #define NW_AWDL_RESYNC_HYSTERESIS_US     1536u    /* Avoid jitter-induced phase flaps */
+#define NW_AWDL_RESYNC_AHEAD_WINDOW_MS   3000u    /* frames saying we run ahead must agree this long ... */
+#define NW_AWDL_RESYNC_AHEAD_MIN_FRAMES  8u       /* ... and this many times before the clock moves back */
 #define NW_AWDL_SYNC_MIN_RSSI_DBM        (-65)    /* Sync parent RSSI floor */
 /* Diagnostic TLV omissions (find which TLV a peer's parser rejects). */
 #define NW_AWDL_OMIT_CHANSEQ         0x01u
@@ -191,6 +193,8 @@ struct nw_awdl_proto_stats {
   int32_t resync_last_diff_us;
   uint32_t resync_max_abs_us;
   uint32_t resync_over_8ms;
+  uint32_t resync_late_held;   /* fresh parent frames saying we run ahead (or stamped late), not adopted */
+  uint32_t resync_ahead_shift; /* clock moved back after a full window of such frames */
 };
 
 struct nw_awdl_proto {
@@ -219,6 +223,10 @@ struct nw_awdl_proto {
   uint32_t current_slot_freq_mhz;
   uint64_t aw_epoch_us;  /* host time at which AW number aw_base started */
   uint64_t last_diff_rx_ts_us; /* RX time of the parent frame last counted in the resync drift stats */
+  /* Minimum-delay filter: window of fresh parent frames that all said we run ahead. */
+  uint64_t ahead_win_start_ms;
+  uint32_t ahead_win_min_us;
+  uint16_t ahead_win_n;
   uint16_t aw_base;
   uint64_t last_psf_ms;
   uint64_t last_mif_ms;

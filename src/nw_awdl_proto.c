@@ -824,20 +824,50 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
       int64_t diff = (our_pos - their_pos) % wrap;
       if (diff < 0) diff += wrap;
       if (diff > wrap / 2) diff -= wrap;
-      if (!parent_changed && best_peer->last_rx_ts_us != proto->last_diff_rx_ts_us) {
+      /* Minimum-delay filter. Host RX stamps are only ever late (ring processing, up to hundreds of ms), and a
+       * late stamp makes diff positive. So a frame with diff < -hysteresis proves we lag and is adopted at once;
+       * frames with diff > hysteresis move the clock only if every fresh parent frame says so for
+       * NW_AWDL_RESYNC_AHEAD_WINDOW_MS / NW_AWDL_RESYNC_AHEAD_MIN_FRAMES, and then by the smallest drift seen.
+       * Each fresh parent frame is judged once; recomputes on stale data change nothing. */
+      bool fresh = best_peer->last_rx_ts_us != proto->last_diff_rx_ts_us;
+      const int64_t hyst = (int64_t)NW_AWDL_RESYNC_HYSTERESIS_US;
+      if (parent_changed) {
+        proto->last_diff_rx_ts_us = best_peer->last_rx_ts_us;
+        proto->aw_epoch_us = aw_start_us;
+        proto->aw_base = best_peer->aw_seq;
+        proto->ahead_win_n = 0u;
+        proto->stats.resync_count++;
+      } else if (fresh) {
         proto->last_diff_rx_ts_us = best_peer->last_rx_ts_us;
         proto->stats.resync_last_diff_us = (int32_t)diff;
         uint32_t mag = (uint32_t)(diff < 0 ? -diff : diff);
         if (mag > proto->stats.resync_max_abs_us) proto->stats.resync_max_abs_us = mag;
         if (mag > 8192u) proto->stats.resync_over_8ms++;
-      }
-      if (diff < 0) diff = -diff;
-      if (parent_changed || diff > (int64_t)NW_AWDL_RESYNC_HYSTERESIS_US) {
-        proto->aw_epoch_us = aw_start_us;
-        proto->aw_base = best_peer->aw_seq;
-        proto->stats.resync_count++;
-      } else {
-        proto->stats.resync_suppressed++;
+        if (diff < -hyst) {
+          proto->aw_epoch_us = aw_start_us;
+          proto->aw_base = best_peer->aw_seq;
+          proto->ahead_win_n = 0u;
+          proto->stats.resync_count++;
+        } else if (diff > hyst) {
+          proto->stats.resync_late_held++;
+          if (proto->ahead_win_n == 0u) {
+            proto->ahead_win_start_ms = now_ms;
+            proto->ahead_win_min_us = (uint32_t)diff;
+          } else if ((uint32_t)diff < proto->ahead_win_min_us) {
+            proto->ahead_win_min_us = (uint32_t)diff;
+          }
+          if (proto->ahead_win_n < 0xffffu) proto->ahead_win_n++;
+          if (proto->ahead_win_n >= NW_AWDL_RESYNC_AHEAD_MIN_FRAMES && now_ms >= proto->ahead_win_start_ms &&
+              now_ms - proto->ahead_win_start_ms >= NW_AWDL_RESYNC_AHEAD_WINDOW_MS) {
+            proto->aw_epoch_us += proto->ahead_win_min_us;
+            proto->ahead_win_n = 0u;
+            proto->stats.resync_count++;
+            proto->stats.resync_ahead_shift++;
+          }
+        } else {
+          proto->ahead_win_n = 0u;
+          proto->stats.resync_suppressed++;
+        }
       }
     }
 
