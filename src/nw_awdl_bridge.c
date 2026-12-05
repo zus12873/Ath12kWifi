@@ -1359,13 +1359,13 @@ void nw_awdl_bridge_step(void) {
            d_sp_aw, d_sp_td, d_sp_nc, d_sp_c4, d_sp_c1, d_sp_our, d_rs, d_rs_sup, d_pexp);
     /* rxd self/group/other, txd unicast/group/unicast-with-peer-on-channel, completions ok/discard/noack/other
      * for unicast data (ud), unicast action (um) and group frames (g); in this window: ROC ready latency max/avg
-     * (ms) and submit-to-completion latency max/avg (us). */
-    lx_log(6, "awdl: ua rxd=%u/%u/%u txd=%u/%u/%u ud=%u/%u/%u/%u um=%u/%u/%u/%u g=%u/%u/%u/%u roc=%u/%u tl=%u/%u",
+     * (ms) and submit-to-completion latency max/avg (us); oc = offchan data TX completion events / unmatched. */
+    lx_log(6, "awdl: ua rxd=%u/%u/%u txd=%u/%u/%u ud=%u/%u/%u/%u um=%u/%u/%u/%u g=%u/%u/%u/%u roc=%u/%u tl=%u/%u oc=%u/%u",
            d_ua.rxd_self, d_ua.rxd_group, d_ua.rxd_other, d_ua.txd_uc, d_ua.txd_group, d_ua.txd_uc_peer_on,
            d_ua.txc[0][0], d_ua.txc[0][1], d_ua.txc[0][2], d_ua.txc[0][3],
            d_ua.txc[1][0], d_ua.txc[1][1], d_ua.txc[1][2], d_ua.txc[1][3],
            d_ua.txc[2][0], d_ua.txc[2][1], d_ua.txc[2][2], d_ua.txc[2][3],
-           d_ua.roc_lat_max_ms, d_roc_avg, d_ua.txl_max_us, d_txl_avg);
+           d_ua.roc_lat_max_ms, d_roc_avg, d_ua.txl_max_us, d_txl_avg, m[36], m[37]);
     /* RX slot alignment: frames counted, matches at our slot -2..+2, AW-in-slot quarters; parent drift last/max/>8ms. */
     lx_log(6, "awdl: al n=%u k=%u/%u/%u/%u/%u q=%u/%u/%u/%u dr=%d/%u/%u",
            d_al_n, d_al[0], d_al[1], d_al[2], d_al[3], d_al[4], d_slq[0], d_slq[1], d_slq[2], d_slq[3],
