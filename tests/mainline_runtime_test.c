@@ -873,6 +873,25 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   assert(nw_awdl_bridge_ua_stats_get(&ua) == 0);
   assert(ua.txd_group == 1u && ua.txd_uc == 0u && ua.txd_uc_peer_on == 0u);
 
+  /* A unicast AWDL data frame must reach the driver too. The P2P device has no associated station for an AWDL
+   * peer, and mac80211's check_assoc TX handler drops unicast data to unassociated stations unless the interface
+   * type has no association (OCB, and the P2P device that carries AWDL). */
+  {
+    unsigned frames_before = tx_frames;
+    u8 uc_eth[60];
+    memset(uc_eth, 0, sizeof(uc_eth));
+    uc_eth[0] = 0x46; uc_eth[1] = 0x34; uc_eth[2] = 0xad; uc_eth[5] = 0x01; /* unicast peer awdl0 MAC */
+    uc_eth[12] = 0x86; uc_eth[13] = 0xdd;
+    assert(nw_wifi_awdl_tx(uc_eth, sizeof(uc_eth)) == 0);
+    nw_mainline_run();
+    struct nw_awdl_ua_stats ua_uc;
+    assert(nw_awdl_bridge_ua_stats_get(&ua_uc) == 0);
+    assert(ua_uc.txd_uc == 1u);
+    assert(tx_frames == frames_before + 1u);
+    assert(last_tx_len >= 24u && (last_tx_frame[0] & 0x0cu) == 0x08u);
+    assert(memcmp(last_tx_frame + 4, uc_eth, 6) == 0);
+  }
+
   /* Test 8-slot bounded action TX queue cap while ROC is IDLE/held */
   if (hw_roc_running) simulate_hw_roc_expire();
   nw_mainline_run();

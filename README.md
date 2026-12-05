@@ -56,6 +56,11 @@ hardware offload handles ordinary traffic.
   uncached pays that cost for packet bytes alone.
 - mac80211 supplies aggregation, reordering, FQ and AQL. IFF_NO_QUEUE
   enters its scheduler directly; bounded fallback queues retain busy frames.
+- mac80211 is staged unmodified except `tx.c`, which
+  `tools/patches/mac80211-awdl-p2p-device-data.patch` lets send data frames
+  from the P2P device without an associated station (AWDL unicast), as it
+  already does for OCB; `out/mac80211/source.json` records the patch and the
+  input and output hashes.
 - NAPI rotates through contexts with a 256-packet/2 ms budget. Work dispatch
   has a 64-item/2 ms budget, with bottom-half priority and ordinary-work fairness.
 - MSI delivery wakes the worker; `nw_wifi_wait_ms` supplies timer deadlines.
