@@ -1111,6 +1111,20 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   if (!(proto->omit_mask & NW_AWDL_OMIT_DATA_PATH) &&
       append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_DATA_PATH_STATE, dp, sizeof(dp)) != 0) return -1;
 
+  /* 5b. Enhanced Data Rate Capabilities TLV (0x07, 20 B like Apple's buildEnhDataRateTlv): 00 00, then an HT
+   * Capabilities element body cut to 18 B (capabilities info, A-MPDU parameters, MCS set without its last reserved
+   * byte). The Mac's parseHTCapTLV marks the peer HT-capable from it; without that, addPeerToFWCache refuses the
+   * peer ("have HTorVHT:0") and no unicast reaches us. 20 MHz only (the channel sequence uses 20 MHz classes),
+   * SM power save disabled, short GI at 20 MHz, RX MCS 0-7, no aggregation limits. */
+  if (!(proto->omit_mask & NW_AWDL_OMIT_HT_CAPS)) {
+    uint8_t ht[20];
+    memset(ht, 0, sizeof(ht));
+    put_le16(ht + 2u, 0x002cu); /* SM PS disabled (bits 2-3), SGI 20 MHz (bit 5) */
+    ht[4] = 0x00u;              /* A-MPDU: 8 KB, no spacing restriction */
+    ht[5] = 0xffu;              /* RX MCS bitmask: MCS 0-7 */
+    if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ENH_DATA_RATE_CAPS, ht, sizeof(ht)) != 0) return -1;
+  }
+
   /* 6. Service Parameters TLV (0x06, Apple 9..41 B value layout per buildServiceParamTlv).
    *    Always emit caller's explicit 0x06 (carrying wifip2pd SUI + service hash bitmap) here
    *    so it appears in every PSF/MIF even if 0x01/0x02 service TLVs span multiple frames. */

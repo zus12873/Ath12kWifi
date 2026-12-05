@@ -936,6 +936,43 @@ static void test_service_tlvs_carry_the_arpa_host(void) {
   CHECK(strcmp(p.hostname, host) == 0 && p.service_tlv_len == 0u);
 }
 
+/* 0x07 (Enhanced Data Rate Capabilities): 00 00 + an HT Capabilities element body, 20 B like Apple's. Without it
+ * the Mac's IO80211AWDLPeer::hasHTorVHTCaps() is false, addPeerToFWCache refuses the tablet ("have HTorVHT:0") and
+ * unicast to the tablet never starts. 20 MHz only, matching the 20 MHz operating classes in the channel sequence. */
+static void test_ht_caps_tlv(void) {
+  const uint8_t mac[6] = {0x02, 0x44, 0x55, 0x66, 0x77, 0x8a};
+  struct nw_awdl_proto p;
+  CHECK(nw_awdl_proto_init(&p, mac, 0u) == 0);
+  nw_awdl_proto_set_enabled(&p, true, NW_AWDL_OPER_MODE_AUTO, 0u);
+  uint8_t frame[NW_AWDL_MAX_FRAME_LEN];
+  size_t flen = 0;
+  struct nw_awdl_rx_meta meta;
+  for (int k = 0; k < 2; k++) {
+    const uint64_t now = 1000000ULL + 100000ULL * (uint64_t)k;
+    if (k == 0) {
+      CHECK(nw_awdl_proto_build_psf(&p, now, frame, sizeof(frame), &flen) == 0);
+      CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, now, &meta) == NW_MGMT_RX_AWDL_PSF);
+    } else {
+      CHECK(nw_awdl_proto_build_mif(&p, now, frame, sizeof(frame), &flen) == 0);
+      CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, now, &meta) == NW_MGMT_RX_AWDL_MIF);
+    }
+    uint16_t l = 0;
+    const uint8_t *v = find_meta_tlv(frame, &meta, NW_AWDL_TLV_ENH_DATA_RATE_CAPS, &l);
+    CHECK(v != NULL && l == 20u);
+    CHECK(v && v[0] == 0u && v[1] == 0u);
+    const uint16_t cap = v ? (uint16_t)(v[2] | (v[3] << 8)) : 0u;
+    CHECK((cap & 0x0002u) == 0u);      /* no 40 MHz */
+    CHECK((cap & 0x000cu) == 0x000cu); /* SM power save disabled */
+    CHECK(v && v[5] == 0xffu);         /* RX MCS 0-7 */
+    CHECK(count_meta_tlvs(frame, &meta, NW_AWDL_TLV_ENH_DATA_RATE_CAPS) == 1);
+  }
+  p.omit_mask = NW_AWDL_OMIT_HT_CAPS;
+  CHECK(nw_awdl_proto_build_mif(&p, 1300000ULL, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, 1300000ULL, &meta) == NW_MGMT_RX_AWDL_MIF);
+  uint16_t l = 0;
+  CHECK(find_meta_tlv(frame, &meta, NW_AWDL_TLV_ENH_DATA_RATE_CAPS, &l) == NULL);
+}
+
 int main(void) {
   test_channel_and_eui64_helpers();
   test_election_tie_breakers_and_rssi_gate();
@@ -947,6 +984,7 @@ int main(void) {
   test_adopted_chanseq_slot0_never_empty();
   test_custom_chanseq_slot0_never_empty();
   test_service_tlvs_carry_the_arpa_host();
+  test_ht_caps_tlv();
   test_mif_arpa_tlv();
   printf("PASS: awdl_proto_test (%d checks)\n", g_checks);
   return 0;

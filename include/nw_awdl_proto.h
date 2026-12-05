@@ -43,6 +43,7 @@ extern "C" {
 #define NW_AWDL_OMIT_SERVICE_PARAMS  0x10u
 #define NW_AWDL_OMIT_VERSION         0x20u
 #define NW_AWDL_OMIT_SERVICE_TLVS    0x40u
+#define NW_AWDL_OMIT_HT_CAPS         0x80u
 #define NW_AWDL_PEER_EXPIRY_MS           5000u    /* Neighbor timeout */
 #define NW_AWDL_ESCALATION_HOLD_MS       2000u    /* Hold 5 GHz data slots after SYN/TLS/QUIC */
 #define NW_AWDL_MAX_PEERS                16u
