@@ -515,6 +515,17 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
   nw_mainline_run();
   assert(awdl_mon_vdev_mode_n >= 2u && awdl_mon_vdev_modes[0] == 18 && awdl_mon_vdev_modes[1] == 19);
   assert(nw_awdl_diag_rxcfg(1, 0) == 0);
+  /* ROC scan variants live in bits 16 and 17. */
+  assert(nw_awdl_rxcfg_roc_flags() == 0);
+  assert(nw_awdl_diag_rxcfg(1, NW_AWDL_RXCFG_ROC_NO_PROMISC | NW_AWDL_RXCFG_STICKY) ==
+         (NW_AWDL_RXCFG_ROC_NO_PROMISC | NW_AWDL_RXCFG_STICKY));
+  assert(nw_awdl_rxcfg_roc_flags() == 1);
+  assert(nw_awdl_diag_rxcfg(1, NW_AWDL_RXCFG_ROC_NO_PROMISC | NW_AWDL_RXCFG_ROC_ACTIVE | NW_AWDL_RXCFG_STICKY) ==
+         (NW_AWDL_RXCFG_ROC_NO_PROMISC | NW_AWDL_RXCFG_ROC_ACTIVE | NW_AWDL_RXCFG_STICKY));
+  assert(nw_awdl_rxcfg_roc_flags() == 3);
+  assert(nw_awdl_diag_rxcfg(1, NW_AWDL_RXCFG_MAX + 1) == -EINVAL);
+  assert(nw_awdl_diag_rxcfg(1, 0) == 0);
+  assert(nw_awdl_rxcfg_roc_flags() == 0);
   nw_mainline_run();
   assert(awdl_mon_vdev_mode_n >= 1u && awdl_mon_vdev_modes[awdl_mon_vdev_mode_n - 1u] == 16);
   awdl_mon_vdev_mode_n = 0;

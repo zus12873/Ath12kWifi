@@ -777,6 +777,12 @@ void nw_awdl_mon_dbg(uint32_t idx, uint32_t val) {
   else __atomic_store_n(&rt->mon_dbg[idx], val, __ATOMIC_RELAXED);
 }
 
+int nw_awdl_rxcfg_roc_flags(void) {
+  struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+  int cfg = rt ? READ_ONCE(rt->rxcfg) : 0;
+  return ((cfg & NW_AWDL_RXCFG_ROC_NO_PROMISC) ? 1 : 0) | ((cfg & NW_AWDL_RXCFG_ROC_ACTIVE) ? 2 : 0);
+}
+
 int nw_awdl_rxcfg_md_data(void) {
   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
   return rt ? ((READ_ONCE(rt->rxcfg) & NW_AWDL_RXCFG_MD_DATA) != 0) : 0;
@@ -1381,10 +1387,11 @@ void nw_awdl_bridge_step(void) {
            d_ua.roc_lat_max_ms, d_roc_avg, d_ua.txl_max_us, d_txl_avg, m[36], m[37]);
     /* Self-addressed RX: Retry-bit frames / SA+sequence repeats / last SA prefix (a sender without our ACK
      * retransmits); unicast data TX path: offchan completion events / unmatched / sent via the offchan data command /
-     * sent without the firmware service; sv = 0x100 | firmware offchan services (bit 0 OFFCHAN_TX_WMI, bit 1 DATA_TID). */
-    lx_log(6, "awdl: ub sf=%u/%u/%02x:%02x:%02x oc=%u/%u/%u/%u sv=%x",
+     * sent without the firmware service; sv = 0x100 | firmware offchan services (bit 0 OFFCHAN_TX_WMI, bit 1 DATA_TID);
+     * rc = 0x10 | last AWDL ROC scan variant (bit 0 no promiscuous filter, bit 1 active scan). */
+    lx_log(6, "awdl: ub sf=%u/%u/%02x:%02x:%02x oc=%u/%u/%u/%u sv=%x rc=%x",
            d_ua.rxd_self_retry, d_ua.rxd_self_dup, d_ua.rxd_self_last_sa[0], d_ua.rxd_self_last_sa[1],
-           d_ua.rxd_self_last_sa[2], m[36], m[37], m[38], m[39], m[31]);
+           d_ua.rxd_self_last_sa[2], m[36], m[37], m[38], m[39], m[31], m[30]);
     /* RX slot alignment: frames counted, matches at our slot -2..+2, AW-in-slot quarters; parent drift last/max/>8ms. */
     lx_log(6, "awdl: al n=%u k=%u/%u/%u/%u/%u q=%u/%u/%u/%u dr=%d/%u/%u",
            d_al_n, d_al[0], d_al[1], d_al[2], d_al[3], d_al[4], d_slq[0], d_slq[1], d_slq[2], d_slq[3],

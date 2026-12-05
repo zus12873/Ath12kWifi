@@ -44,6 +44,8 @@ void nw_awdl_mon_dbg(uint32_t idx, uint32_t val);
 int nw_awdl_rxcfg_variant(void);
 int nw_awdl_rxcfg_md_data(void);
 int nw_awdl_rxcfg_reinject(void);
+/* AWDL ROC scan variant from kern.unixnu_awdl_rxcfg: bit 0 no promiscuous filter, bit 1 active (not passive) scan. */
+int nw_awdl_rxcfg_roc_flags(void);
 void nw_awdl_bridge_radio_off(void);
 /* Diagnostic RXDMA ring selection variant: set=0 reads, set=1 writes value (0..NW_AWDL_RXCFG_MAX);
  * a non-zero variant reverts to 0 after NW_AWDL_RXCFG_HOLD_MS. Returns the variant or -errno. */
@@ -63,7 +65,11 @@ int nw_awdl_diag_rxcfg(int set, int value);
 #define NW_AWDL_RXCFG_NO_REINJECT 16384
 /* bit 15: AWDL-only mode, kept across awdl0 sleep until rewritten or the radio is switched off */
 #define NW_AWDL_RXCFG_AWDL_ONLY 32768
-#define NW_AWDL_RXCFG_MAX 65535
+/* bits 16, 17: AWDL ROC scan without the promiscuous filter / as an active scan (diagnostic: does the radio ACK
+ * frames to the awdl0 MAC under each variant) */
+#define NW_AWDL_RXCFG_ROC_NO_PROMISC 65536
+#define NW_AWDL_RXCFG_ROC_ACTIVE 131072
+#define NW_AWDL_RXCFG_MAX 262143
 /* monitor vdev callback mode: continuous up, on (mode & 0xffff) MHz when no channel context exists */
 #define NW_AWDL_MON_VDEV_SOLO 0x10000u
 #define NW_AWDL_ONLY_MON_FREQ_MHZ 5745u

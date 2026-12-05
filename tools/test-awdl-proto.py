@@ -147,6 +147,9 @@ if ("offchan_data ? WMI_OFFCHAN_DATA_TX_SEND_CMDID :" not in wmi_src or
         "offchan_data ? WMI_TAG_OFFCHAN_DATA_TX_SEND_CMD :" not in wmi_src or
         "ieee80211_is_data(hdr->frame_control) &&\n\t    !is_multicast_ether_addr(hdr->addr1)" not in wmi_src):
     raise SystemExit("FAIL: wmi.c does not send P2P-device unicast data with WMI_OFFCHAN_DATA_TX_SEND_CMDID")
+if ("arg->scan_f_promisc_mode = !(roc_cfg & 1);" not in mac_src or
+        "if (roc_cfg & 2)\n\t\t\t\targ->scan_f_passive = 0;" not in mac_src):
+    raise SystemExit("FAIL: mac.c AWDL ROC does not honour the rxcfg ROC scan variants")
 dp_rx_src = (root / "out/ath12k-src/dp_rx.c").read_text()
 if "nw_awdl_is_action_frame(" not in dp_rx_src:
     raise SystemExit("FAIL: dp_rx.c missing nw_awdl_is_action_frame Action RXDMA capture")
