@@ -722,6 +722,52 @@ static void test_adopted_chanseq_slot0_never_empty(void) {
   }
 }
 
+/* A sequence set from above (IOCTL / country defaults) with slot 0 empty must not reach the air with a 0 there either:
+ * IO80211AWDLPeer::updateAwdlChanSeq rejects a peer sequence whose first channel is 0 (reason=1). */
+static void test_custom_chanseq_slot0_never_empty(void) {
+  const uint8_t mac[6] = {0x02, 0x40, 0x00, 0x00, 0x00, 0x07};
+  struct nw_awdl_proto p;
+  CHECK(nw_awdl_proto_init(&p, mac, 1000u) == 0);
+  nw_awdl_proto_set_country(&p, "CN");
+  nw_awdl_proto_set_enabled(&p, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  /* Dense sequence (>= 4 entries, copied as is into the active sequence) with slot 0 empty. */
+  uint16_t dense[16];
+  for (unsigned i = 0u; i < 16u; i++) dense[i] = (i == 0u) ? 0u : (i == 8u ? 2437u : 5745u);
+  CHECK(nw_awdl_proto_set_chanseq_mhz(&p, dense, 16u) == 0);
+  CHECK(p.idle_chanseq[0] == 149u && p.active_chanseq[0] == 149u);
+  /* Sparse sequence (< 4 entries) with slot 0 empty. */
+  uint16_t sparse[16];
+  memset(sparse, 0, sizeof(sparse));
+  sparse[2] = 5745u;
+  sparse[8] = 2437u;
+  CHECK(nw_awdl_proto_set_chanseq_mhz(&p, sparse, 16u) == 0);
+  CHECK(p.idle_chanseq[0] == 149u && p.active_chanseq[0] != 0u);
+  /* Only 2.4 GHz entries: the first non-zero entry fills slot 0. */
+  uint16_t ch6only[16];
+  memset(ch6only, 0, sizeof(ch6only));
+  ch6only[8] = 2437u;
+  CHECK(nw_awdl_proto_set_chanseq_mhz(&p, ch6only, 16u) == 0);
+  CHECK(p.idle_chanseq[0] == 6u);
+  /* What goes on the air, idle and escalated. */
+  CHECK(nw_awdl_proto_set_chanseq_mhz(&p, dense, 16u) == 0);
+  for (int esc = 0; esc < 2; esc++) {
+    if (esc) p.escalate_until_ms = 999999u;
+    uint8_t out[NW_AWDL_MAX_FRAME_LEN];
+    size_t olen = 0;
+    const uint8_t *cv = NULL;
+    uint16_t cvl = 0;
+    CHECK(nw_awdl_proto_build_psf(&p, 1200000ULL, out, sizeof(out), &olen) == 0);
+    CHECK(find_tlv(out, olen, NW_AWDL_TLV_CHANSEQ, &cv, &cvl) && cvl >= 38u);
+    CHECK(cv[6] == 149u && cv[7] != 0u);
+    CHECK(find_tlv(out, olen, NW_AWDL_TLV_SYNCPARAMS, &cv, &cvl) && cvl >= 71u);
+    CHECK(cv[33u + 6u] == 149u && cv[33u + 7u] != 0u);
+  }
+  /* An all-zero sequence is still accepted and leaves nothing to fill. */
+  uint16_t none[16];
+  memset(none, 0, sizeof(none));
+  CHECK(nw_awdl_proto_set_chanseq_mhz(&p, none, 16u) == 0);
+}
+
 /* A slave follows its sync parent's AW clock from the sync parameters (TX down counter + AW sequence number),
  * runs 4-AW (64 TU) sequence slots, and advertises the same timing in its own frames. */
 static void test_aw_clock_follows_parent(void) {
@@ -842,6 +888,7 @@ int main(void) {
   test_26c5035r_tlvs_service_params_and_coexistence();
   test_aw_clock_follows_parent();
   test_adopted_chanseq_slot0_never_empty();
+  test_custom_chanseq_slot0_never_empty();
   test_mif_arpa_tlv();
   printf("PASS: awdl_proto_test (%d checks)\n", g_checks);
   return 0;

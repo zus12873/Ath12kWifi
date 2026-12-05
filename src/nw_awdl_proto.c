@@ -296,6 +296,21 @@ int nw_awdl_proto_set_chanseq_mhz(struct nw_awdl_proto *proto, const uint16_t *f
       proto->preferred_5g_freq_mhz = freqs_mhz[i];
     }
   }
+  /* IO80211AWDLPeer::updateAwdlChanSeq rejects a peer sequence whose first channel is 0 (reason=1), so slot 0 never
+   * stays empty: use the 5 GHz social channel of this sequence, or its first channel when it has none. */
+  if (next[0] == 0u && non_zero > 0u) {
+    if (last_5g != 0u) {
+      next[0] = nw_awdl_freq_to_chan(last_5g);
+    } else {
+      for (size_t i = 1; i < count; ++i) {
+        if (next[i] != 0u) {
+          next[0] = next[i];
+          break;
+        }
+      }
+    }
+    non_zero++;
+  }
   memcpy(proto->idle_chanseq, next, sizeof(next));
   if (non_zero >= 4u) {
     memcpy(proto->active_chanseq, next, sizeof(next));
