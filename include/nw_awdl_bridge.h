@@ -79,6 +79,8 @@ enum { NW_AWDL_TXC_UC_DATA = 0, NW_AWDL_TXC_UC_MGMT = 1, NW_AWDL_TXC_GROUP = 2, 
 enum { NW_AWDL_TXC_OK = 0, NW_AWDL_TXC_DISCARD = 1, NW_AWDL_TXC_NOACK = 2, NW_AWDL_TXC_OTHER = 3, NW_AWDL_TXC_BUCKETS = 4 };
 struct nw_awdl_ua_stats {
   uint32_t rxd_self, rxd_group, rxd_other;  /* AWDL data frames seen on RX, by destination (self-echo excluded) */
+  uint32_t rxd_self_retry, rxd_self_dup;    /* self-addressed frames with the Retry bit / repeating SA + sequence */
+  uint8_t rxd_self_last_sa[3];              /* first 3 bytes of the last self-addressed frame's SA */
   uint32_t txd_uc, txd_group;               /* AWDL data frames submitted */
   uint32_t txd_uc_peer_on;                  /* unicast submits whose destination's own sequence is on the TX channel */
   uint32_t txc[NW_AWDL_TXC_CLASSES][NW_AWDL_TXC_BUCKETS];

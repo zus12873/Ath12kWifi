@@ -961,7 +961,21 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
     assert(u2.rxd_self == u1.rxd_self + 1u);
     assert(u2.rxd_group == u1.rxd_group + 1u);
     assert(u2.rxd_other == u1.rxd_other + 1u);
-    nw_mainline_run(); /* drain the two delivered frames */
+    assert(u2.rxd_self_retry == u1.rxd_self_retry && u2.rxd_self_dup == u1.rxd_self_dup);
+    assert(u2.rxd_self_last_sa[0] == 0x72 && u2.rxd_self_last_sa[1] == 0x5f && u2.rxd_self_last_sa[2] == 0x11);
+    /* A retransmission (Retry bit, same SA and sequence) of the self-addressed frame counts as retry and repeat;
+     * a new sequence number with the Retry bit set counts as retry only. */
+    memcpy(df + 4, sst.self_mac, 6);
+    df[1] = 0x08;
+    assert(nw_awdl_data_rx_hook(df, sizeof(df), 5745u, -40) == 1);
+    df[22] = 0x10;
+    assert(nw_awdl_data_rx_hook(df, sizeof(df), 5745u, -40) == 1);
+    struct nw_awdl_ua_stats u3;
+    assert(nw_awdl_bridge_ua_stats_get(&u3) == 0);
+    assert(u3.rxd_self == u2.rxd_self + 2u);
+    assert(u3.rxd_self_retry == u2.rxd_self_retry + 2u);
+    assert(u3.rxd_self_dup == u2.rxd_self_dup + 1u);
+    nw_mainline_run(); /* drain the four delivered frames */
   }
   simulate_hw_roc_expire();
   nw_mainline_run();

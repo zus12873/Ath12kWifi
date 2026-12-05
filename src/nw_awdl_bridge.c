@@ -97,6 +97,9 @@ struct nw_awdl_runtime {
   uint32_t tx_compl_ok, tx_compl_err, tx_compl_last_status;
   uint32_t mon_ppdu, mon_mpdu;
   struct nw_awdl_ua_stats ua;
+  uint8_t ua_self_sa[6];      /* SA and sequence control of the last self-addressed data frame (dup check) */
+  uint16_t ua_self_sc;
+  uint8_t ua_self_seen;
   uint32_t ua_last_roc_n, ua_last_roc_sum, ua_last_txl_n, ua_last_txl_sum;
   /* Submit times (us) of frames awaiting their WMI completion, oldest first; the oldest is dropped when full. */
   uint64_t txq_us[16];
@@ -829,8 +832,18 @@ int nw_awdl_data_rx_hook(const uint8_t *frame, size_t len,
   }
   if (memcmp(frame + 10u, rt->proto.self_mac, 6u) != 0) {
     if ((frame[4] & 0x01u) != 0u) rt->ua.rxd_group++;
-    else if (memcmp(frame + 4u, rt->proto.self_mac, 6u) == 0) rt->ua.rxd_self++;
-    else rt->ua.rxd_other++;
+    else if (memcmp(frame + 4u, rt->proto.self_mac, 6u) == 0) {
+      /* A sender that gets no ACK retransmits with the Retry bit set and the same sequence number. */
+      uint16_t sc = (uint16_t)(frame[22] | (frame[23] << 8));
+      rt->ua.rxd_self++;
+      if ((frame[1] & 0x08u) != 0u) rt->ua.rxd_self_retry++;
+      if (rt->ua_self_seen && rt->ua_self_sc == sc && memcmp(rt->ua_self_sa, frame + 10u, 6u) == 0)
+        rt->ua.rxd_self_dup++;
+      memcpy(rt->ua_self_sa, frame + 10u, 6u);
+      memcpy(rt->ua.rxd_self_last_sa, frame + 10u, 3u);
+      rt->ua_self_sc = sc;
+      rt->ua_self_seen = 1u;
+    } else rt->ua.rxd_other++;
   }
   /* Ignore self-echoed frames (SA == self_mac) and third-party unicast frames
    * (DA must be multicast/broadcast or our own awdl0 LAA MAC). */
@@ -1366,6 +1379,12 @@ void nw_awdl_bridge_step(void) {
            d_ua.txc[1][0], d_ua.txc[1][1], d_ua.txc[1][2], d_ua.txc[1][3],
            d_ua.txc[2][0], d_ua.txc[2][1], d_ua.txc[2][2], d_ua.txc[2][3],
            d_ua.roc_lat_max_ms, d_roc_avg, d_ua.txl_max_us, d_txl_avg, m[36], m[37]);
+    /* Self-addressed RX: Retry-bit frames / SA+sequence repeats / last SA prefix (a sender without our ACK
+     * retransmits); unicast data TX path: offchan completion events / unmatched / sent via the offchan data command /
+     * sent without the firmware service; sv = 0x100 | firmware offchan services (bit 0 OFFCHAN_TX_WMI, bit 1 DATA_TID). */
+    lx_log(6, "awdl: ub sf=%u/%u/%02x:%02x:%02x oc=%u/%u/%u/%u sv=%x",
+           d_ua.rxd_self_retry, d_ua.rxd_self_dup, d_ua.rxd_self_last_sa[0], d_ua.rxd_self_last_sa[1],
+           d_ua.rxd_self_last_sa[2], m[36], m[37], m[38], m[39], m[31]);
     /* RX slot alignment: frames counted, matches at our slot -2..+2, AW-in-slot quarters; parent drift last/max/>8ms. */
     lx_log(6, "awdl: al n=%u k=%u/%u/%u/%u/%u q=%u/%u/%u/%u dr=%d/%u/%u",
            d_al_n, d_al[0], d_al[1], d_al[2], d_al[3], d_al[4], d_slq[0], d_slq[1], d_slq[2], d_slq[3],
