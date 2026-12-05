@@ -518,6 +518,8 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
                                        sizeof(psf_dot11_bcd), &psf_len_bcd) == 0);
   assert(nw_awdl_mgmt_rx_hook(psf_dot11_bcd, psf_len_bcd, 5180u, -45, 50000ULL) == 1);
   nw_mainline_run();
+  /* Mode 2 needs the peer AND a ready ROC off the home channel: one more step lets the ROC come up. */
+  nw_mainline_run();
   assert(awdl_rx_filter_state == 2);
 
   /* Bug C: AWDL data TX with >= 20 ms remaining coalesces onto active ROC (no secondary 10 ms ROC). */
@@ -592,6 +594,7 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
 
   /* Once STA is idle again, AWDL automatically re-creates p2p_wdev and resumes ROC (peer still live -> mode 2). */
   nw_mainline_run();
+  nw_mainline_run();
   assert(interfaces == 2 && awdl_rx_filter_state == 2 && hw_roc_starts == 4 && p2p_roc.state == NW_ROC_ON_CHANNEL);
 
   /* Bug D (3): Wi-Fi OFF (nw_wifi_power(0)) tears down p2p_wdev BEFORE dev_close(primary) so
@@ -607,6 +610,7 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
   nw_wifi_power(1);
   nw_mainline_run();
   assert(starts == starts_before + 1u && interfaces == 1);
+  nw_mainline_run();
   nw_mainline_run();
   assert(interfaces == 2 && awdl_rx_filter_state == 2 && warn_count == 0);
 
@@ -962,6 +966,7 @@ static void awdl_cd88n_airdrop_discovery_regression(struct net_device *dev) {
   assert(nw_awdl_mgmt_rx_hook(peer_psf, peer_psf_len, 5745u, -45, ticks * 1000ULL) == 1);
   assert(nw_awdl_mgmt_rx_hook(peer_psf, peer_psf_len, 5745u, -45, ticks * 1000ULL + 500ULL) == 1);
   if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
   nw_mainline_run();
   nw_wifi_awdl_status_get(&st);
   assert(st.peer_count == 1u && st.is_master == 0u && awdl_rx_filter_state == 2);

@@ -1177,9 +1177,13 @@ void nw_awdl_bridge_step(void) {
     lx_log(6, "awdl: rxcfg %d", rxcfg_now);
   }
   /* WCN7850 3-mode RXDMA filter:
-   *   mode 1 (peer_count == 0): FP data + FP/MD/MO ACTION & ACTION_NOACK only (zero data flood)
-   *   mode 2 (peer_count > 0):  mode 1 + MD/MO unassociated AWDL Data frames */
-  int want_rx_mode = (peer_count > 0u) ? 2 : 1;
+   *   mode 1: FP data + FP/MD/MO ACTION & ACTION_NOACK only (zero data flood)
+   *   mode 2: mode 1 + MD/MO unassociated data frames, only while peers exist AND a ROC holds the radio on an
+   *           AWDL channel other than en0's. With the monitor vdev up, MO data on the home channel is every
+   *           other station's traffic in the BSS, which floods the shared RX buffers and stalls en0. */
+  bool on_awdl_channel = rt->hw_roc_active && rt->hw_roc_ready && rt->hw_roc_freq_mhz != 0u &&
+                         rt->hw_roc_freq_mhz != rt->last_home_freq_mhz;
+  int want_rx_mode = (peer_count > 0u && on_awdl_channel) ? 2 : 1;
   if (rt->p2p_started) {
     awdl_hw_set_rx_filter(rt, want_rx_mode);
   }
