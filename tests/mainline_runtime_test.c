@@ -605,14 +605,15 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
   assert(stops == stops_before + 1u);
   assert(interfaces == 0 && awdl_rx_filter_state == 0 && p2p_roc.state == NW_ROC_IDLE && warn_count == 0);
 
-  /* Wi-Fi ON (nw_wifi_power(1)) reopens primary and AWDL cleanly re-creates p2p_wdev. */
+  /* Wi-Fi ON (nw_wifi_power(1)) reopens primary; until the STA associates again AWDL holds every ROC (and so
+   * does not re-create p2p_wdev), leaving the scan engine to the STA's reconnect scans. */
   unsigned starts_before = starts;
   nw_wifi_power(1);
   nw_mainline_run();
   assert(starts == starts_before + 1u && interfaces == 1);
   nw_mainline_run();
   nw_mainline_run();
-  assert(interfaces == 2 && awdl_rx_filter_state == 2 && warn_count == 0);
+  assert(interfaces == 1 && p2p_roc.state == NW_ROC_IDLE && !hw_roc_running && warn_count == 0);
 
   /* Clean AWDL disable + control detach leaves zero leaks and balanced start/stop. */
   assert(!nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL));
@@ -817,7 +818,7 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   nw_mainline_run();
   assert(nw_awdl_bridge_next_wait_ms(1000u) > 0u);
   event(NW_CONTROL_SCAN_DONE, 0, NULL);
-  ticks += 100u; /* let baseline gap elapse so held AWDL data drains cleanly */
+  ticks += 200u; /* let the 128 ms STA gap elapse so held AWDL data drains cleanly */
   nw_mainline_run();
   nw_wifi_awdl_status_get(&st);
   assert(st.tx_data == 1u);
@@ -836,8 +837,8 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
 
   /* Bug 5 + cd88m Bug 3D: STA-throughput off-channel ROC home-channel return gap!
    * STA is connected on 5180 MHz, AWDL runs off-channel on 5220 MHz.
-   * With peer_count == 0 and unescalated, idle discovery enforces 128 ms gap and 56 ms dwell;
-   * once escalated or peer_count > 0, gap drops to 32 ms / 64 ms respectively. */
+   * With peer_count == 0 and unescalated, idle discovery enforces 192 ms gap and 56 ms dwell;
+   * once escalated or peer_count > 0, gap drops to 32 ms / 128 ms respectively. */
   if (hw_roc_running) simulate_hw_roc_expire();
   nw_mainline_run();
   assert(p2p_roc.state == NW_ROC_IDLE);
@@ -848,11 +849,11 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   nw_mainline_run();
   assert(p2p_roc.state == NW_ROC_IDLE);
   unsigned starts_after_end = hw_roc_starts;
-  /* Advance 64 ms (< 128 ms idle discovery gap) on an active 5220 MHz slot -> ROC deferred! */
-  ticks += 64u;
+  /* Advance 128 ms (< 192 ms idle discovery gap) on an active 5220 MHz slot -> ROC deferred! */
+  ticks += 128u;
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end && p2p_roc.state == NW_ROC_IDLE);
-  /* Advance past 128 ms idle discovery gap -> ROC allowed with >= 56 ms discovery dwell! */
+  /* Advance past the 192 ms idle discovery gap -> ROC allowed with >= 56 ms discovery dwell! */
   ticks += 64u;
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end + 1u && p2p_roc.state == NW_ROC_ON_CHANNEL);

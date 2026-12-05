@@ -34,8 +34,10 @@
 #define NW_AWDL_IDLE_DISCOVERY_DWELL  56u
 #define NW_AWDL_TX_MIN_REMAIN_MS      20u
 #define NW_AWDL_ROC_SW_GRACE_MS       150u
-#define NW_AWDL_STA_ROC_MIN_GAP_MS    64u
-#define NW_AWDL_STA_IDLE_ROC_GAP_MS   128u
+/* Home-channel time between two AWDL ROCs while en0 is associated: at most about a third of the radio goes to
+ * AWDL with 64 TU slot ROCs, so the AP keeps the STA (escalated transfers still use the 32 ms gap). */
+#define NW_AWDL_STA_ROC_MIN_GAP_MS    128u
+#define NW_AWDL_STA_IDLE_ROC_GAP_MS   192u
 #define NW_AWDL_STA_STREAM_ROC_GAP_MS 250u
 #define NW_AWDL_STA_ESCALATED_GAP_MS  32u
 #define NW_AWDL_DIAG_INTERVAL_MS      30000u
@@ -99,6 +101,7 @@ struct nw_awdl_runtime {
   bool rxcfg_dirty;
   uint64_t rxcfg_expire_ms;
   bool mon_vdev_up;
+  bool sta_hold;
   uint64_t mon_vdev_check_ms;
   uint64_t last_diag_log_ms;
 
@@ -1187,10 +1190,11 @@ void nw_awdl_bridge_step(void) {
   if (rt->p2p_started) {
     awdl_hw_set_rx_filter(rt, want_rx_mode);
   }
-  /* Monitor vdev for foreign-BSSID MPDU DMA (on unless kern.unixnu_awdl_rxcfg bit 2): bring it up/down on change and
+  /* Monitor vdev for foreign-BSSID MPDU DMA (kern.unixnu_awdl_rxcfg bit 2, off by default until it is shown not to
+   * take en0 down): bring it up/down on change and
    * re-check every 5 s so it follows the home channel; re-apply the ring selection after it comes up. */
   {
-    bool want_mon = rt->p2p_started && (rxcfg_now & NW_AWDL_RXCFG_NO_MONVDEV) == 0;
+    bool want_mon = rt->p2p_started && coex.connected && (rxcfg_now & NW_AWDL_RXCFG_MONVDEV) != 0;
     if (want_mon != rt->mon_vdev_up ||
         (want_mon && now_ms - rt->mon_vdev_check_ms >= NW_AWDL_MON_VDEV_RECHECK_MS)) {
       nw_awdl_hw_rx_filter_fn fn = READ_ONCE(g_awdl_rx_filter_fn);
@@ -1216,6 +1220,24 @@ void nw_awdl_bridge_step(void) {
       nw_awdl_bridge_preempt_roc(NW_ROC_END_PREEMPT_SCAN);
     }
     return;
+  }
+  /* en0 first: hold every AWDL ROC while the radio is on but the STA is not associated (dropped, scanning,
+   * joining). A ROC owns the firmware scan engine, so airportd's reconnect scans fail with EBUSY before the
+   * coex guard ever sees them as scanning; with AWDL hopping in step with its peers the STA never rejoined
+   * (cd88t-cd88v). AWDL hops again once en0 is back up. */
+  if (!coex.connected) {
+    if (!rt->sta_hold) {
+      rt->sta_hold = true;
+      lx_log(6, "awdl: roc held, en0 not associated");
+    }
+    if (roc && roc->state != NW_ROC_IDLE) {
+      nw_awdl_bridge_preempt_roc(NW_ROC_END_PREEMPT_ROAM);
+    }
+    return;
+  }
+  if (rt->sta_hold) {
+    rt->sta_hold = false;
+    lx_log(6, "awdl: roc resumed, en0 associated");
   }
 
   uint32_t target_freq = slot_freq;
