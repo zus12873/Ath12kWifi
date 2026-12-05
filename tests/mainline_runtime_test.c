@@ -131,12 +131,13 @@ static int mock_cancel_remain_on_channel(struct ieee80211_hw *hw, struct ieee802
   }
   return 0;
 }
-static int awdl_mon_vdev_state;
+static int awdl_mon_vdev_modes[16];
+static unsigned awdl_mon_vdev_mode_n;
 static int mock_awdl_rx_filter(void *ctx, int mode) {
   (void)ctx;
-  /* Modes 16/17 drive the standalone monitor vdev, not the ring selection. */
+  /* Modes 16..20 drive the standalone monitor vdev, not the ring selection. */
   if (mode >= 16) {
-    awdl_mon_vdev_state = mode & 1;
+    if (awdl_mon_vdev_mode_n < 16u) awdl_mon_vdev_modes[awdl_mon_vdev_mode_n++] = mode;
     return 0;
   }
   awdl_rx_filter_calls++;
@@ -506,6 +507,17 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
   assert(interfaces == 2 && awdl_rx_filter_state == 1 && hw_roc_starts == 1);
   assert(hw_roc_last_duration >= 36u && hw_roc_min_duration >= 36u);
   assert(p2p_roc.state == NW_ROC_ON_CHANNEL && warn_count == 0);
+
+  /* Duty-cycled monitor vdev (diagnostic bit 13): created once, started while the ROC holds an AWDL channel off
+   * en0's, deleted when the bit is cleared (the ROC keeps running for the checks below). */
+  awdl_mon_vdev_mode_n = 0;
+  assert(nw_awdl_diag_rxcfg(1, 8192 | 8) == (8192 | 8));
+  nw_mainline_run();
+  assert(awdl_mon_vdev_mode_n >= 2u && awdl_mon_vdev_modes[0] == 18 && awdl_mon_vdev_modes[1] == 19);
+  assert(nw_awdl_diag_rxcfg(1, 0) == 0);
+  nw_mainline_run();
+  assert(awdl_mon_vdev_mode_n >= 1u && awdl_mon_vdev_modes[awdl_mon_vdev_mode_n - 1u] == 16);
+  awdl_mon_vdev_mode_n = 0;
 
   /* Peer discovery (peer_count 0 -> 1) promotes RXDMA filter from mode 1 to mode 2 (+ MD/MO data). */
   const u8 peer_mac_bcd[6] = {0x02, 0x33, 0x44, 0x55, 0x66, 0x77};

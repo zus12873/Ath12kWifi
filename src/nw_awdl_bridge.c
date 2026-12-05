@@ -101,6 +101,7 @@ struct nw_awdl_runtime {
   bool rxcfg_dirty;
   uint64_t rxcfg_expire_ms;
   bool mon_vdev_up;
+  bool mon_vdev_created;
   bool sta_hold;
   uint8_t rx_tlv_logs;
   uint64_t rx_tlv_log_ms;
@@ -340,11 +341,12 @@ static bool awdl_hw_roc_has_tx_margin(const struct nw_awdl_runtime *rt,
 
 static void awdl_hw_teardown_p2p_device(struct nw_awdl_runtime *rt) {
   awdl_hw_set_rx_filter(rt, 0);
-  if (rt->mon_vdev_up) {
+  if (rt->mon_vdev_up || rt->mon_vdev_created) {
     nw_awdl_hw_rx_filter_fn fn = READ_ONCE(g_awdl_rx_filter_fn);
     void *ctx = READ_ONCE(g_awdl_rx_filter_ctx);
     if (fn) (void)fn(ctx, 16);
     rt->mon_vdev_up = false;
+    rt->mon_vdev_created = false;
   }
   struct cfg80211_registered_device *rdev = awdl_primary_rdev();
   if (rdev && rt->p2p_wdev) {
@@ -994,6 +996,23 @@ static void awdl_log_tlv_list(const char *tag, const uint8_t *frame, size_t flen
     pos += 3u + l;
   }
   for (size_t i = 0; i < o; i += 90u) lx_log(6, "awdl: %.90s", b + i);
+  /* The value of a received election v2 TLV (0x18) in hex, to check its field layout against Apple's frames. */
+  if (tag[0] == 'r') {
+    pos = m->tlv_offset;
+    while (pos + 3u <= end) {
+      unsigned t = frame[pos], l = (unsigned)frame[pos + 1u] | ((unsigned)frame[pos + 2u] << 8);
+      if (pos + 3u + l > end) break;
+      if (t == 0x18u) {
+        char hx[100];
+        unsigned n = l > 48u ? 48u : l;
+        for (unsigned k = 0; k < n; k++) snprintf(hx + 2u * k, sizeof(hx) - 2u * k, "%02x", frame[pos + 3u + k]);
+        hx[2u * n] = 0;
+        lx_log(6, "awdl: rx 18 %.96s", hx);
+        break;
+      }
+      pos += 3u + l;
+    }
+  }
 }
 
 void nw_awdl_bridge_step(void) {
@@ -1208,8 +1227,8 @@ void nw_awdl_bridge_step(void) {
            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10]);
     lx_log(6, "awdl: md2 dv=%u a=%u d=%u o=%u rj=%u ss=%u hp=%u tp=%u c=%d",
            m[11], m[12], m[13], m[14], m[15], m[16], m[23], m[24], rxcfg_now);
-    lx_log(6, "awdl: md3 mp=%x sp=%x ec=%u dc=%u pr=%u fl=%u",
-           m[20], m[21], m[22], m[25], m[26], m[27]);
+    lx_log(6, "awdl: md3 mp=%x sp=%x ec=%u dc=%u pr=%u fl=%u du=%u/%u/%u e%u",
+           m[20], m[21], m[22], m[25], m[26], m[27], m[17], m[18], m[19], m[29]);
     lx_log(6, "awdl: sp aw=%u td=%u nc=%u c4=%u c1=%u our=%u rs=%u/%u ex=%u",
            d_sp_aw, d_sp_td, d_sp_nc, d_sp_c4, d_sp_c1, d_sp_our, d_rs, d_rs_sup, d_pexp);
   }
@@ -1228,20 +1247,49 @@ void nw_awdl_bridge_step(void) {
   if (rt->p2p_started) {
     awdl_hw_set_rx_filter(rt, want_rx_mode);
   }
-  /* Monitor vdev for foreign-BSSID MPDU DMA (kern.unixnu_awdl_rxcfg bit 2, off by default until it is shown not to
-   * take en0 down): bring it up/down on change and
-   * re-check every 5 s so it follows the home channel; re-apply the ring selection after it comes up. */
+  /* Monitor vdev for foreign-BSSID MPDU DMA, only while en0 is associated:
+   *   bit 2 (continuous): up on the home channel, re-checked every 5 s. While it is up en0 stops receiving its
+   *          own traffic (cd88s..cd88y), so it is a diagnostic.
+   *   bit 13 (duty-cycled): created once, started while a ROC holds the radio on an AWDL channel other than
+   *          en0's (en0 receives nothing then anyway) and stopped as soon as the ROC ends.
+   * Modes passed to the RX filter callback: 16 delete, 17 continuous up, 18 create, 19 start, 20 stop. */
   {
-    bool want_mon = rt->p2p_started && coex.connected && (rxcfg_now & NW_AWDL_RXCFG_MONVDEV) != 0;
-    if (want_mon != rt->mon_vdev_up ||
-        (want_mon && now_ms - rt->mon_vdev_check_ms >= NW_AWDL_MON_VDEV_RECHECK_MS)) {
-      nw_awdl_hw_rx_filter_fn fn = READ_ONCE(g_awdl_rx_filter_fn);
-      void *ctx = READ_ONCE(g_awdl_rx_filter_ctx);
-      int rc = fn ? fn(ctx, want_mon ? 17 : 16) : -EOPNOTSUPP;
-      if (want_mon != rt->mon_vdev_up || rc != 0) lx_log(6, "awdl: monvdev %d rc %d", want_mon ? 1 : 0, rc);
-      if (want_mon && !rt->mon_vdev_up && rc == 0) rt->rx_filter_mode = -1;
-      rt->mon_vdev_up = want_mon && rc == 0;
-      rt->mon_vdev_check_ms = now_ms;
+    nw_awdl_hw_rx_filter_fn fn = READ_ONCE(g_awdl_rx_filter_fn);
+    void *ctx = READ_ONCE(g_awdl_rx_filter_ctx);
+    bool cont = rt->p2p_started && coex.connected && (rxcfg_now & NW_AWDL_RXCFG_MONVDEV) != 0;
+    bool duty = !cont && rt->p2p_started && coex.connected && (rxcfg_now & NW_AWDL_RXCFG_MON_DUTY) != 0;
+    int rc = 0;
+    if (cont) {
+      if (!rt->mon_vdev_up || now_ms - rt->mon_vdev_check_ms >= NW_AWDL_MON_VDEV_RECHECK_MS) {
+        rc = fn ? fn(ctx, 17) : -EOPNOTSUPP;
+        if (!rt->mon_vdev_up || rc != 0) lx_log(6, "awdl: monvdev 1 rc %d", rc);
+        if (!rt->mon_vdev_up && rc == 0) rt->rx_filter_mode = -1;
+        rt->mon_vdev_up = rc == 0;
+        rt->mon_vdev_created = rc == 0;
+        rt->mon_vdev_check_ms = now_ms;
+      }
+    } else if (duty) {
+      if (!rt->mon_vdev_created) {
+        rc = fn ? fn(ctx, 18) : -EOPNOTSUPP;
+        lx_log(6, "awdl: monvdev duty create rc %d", rc);
+        rt->mon_vdev_created = rc == 0;
+        if (rc == 0) rt->rx_filter_mode = -1;
+      }
+      if (rt->mon_vdev_created && on_awdl_channel && !rt->mon_vdev_up) {
+        rc = fn ? fn(ctx, 19) : -EOPNOTSUPP;
+        rt->mon_vdev_up = rc == 0;
+        nw_awdl_mon_dbg(rc == 0 ? 17u : 18u, 1u);
+        if (rc != 0) nw_awdl_mon_dbg(29u, (uint32_t)-rc);
+      } else if (rt->mon_vdev_up && !on_awdl_channel) {
+        if (fn) (void)fn(ctx, 20);
+        rt->mon_vdev_up = false;
+        nw_awdl_mon_dbg(19u, 1u);
+      }
+    } else if (rt->mon_vdev_up || rt->mon_vdev_created) {
+      if (fn) (void)fn(ctx, 16);
+      lx_log(6, "awdl: monvdev 0");
+      rt->mon_vdev_up = false;
+      rt->mon_vdev_created = false;
     }
   }
   awdl_notify_bt_coex((coex.radio_enabled && !coex.sleeping) ? ch6_active : 0);

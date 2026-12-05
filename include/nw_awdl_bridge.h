@@ -53,7 +53,9 @@ int nw_awdl_diag_rxcfg(int set, int value);
 #define NW_AWDL_RXCFG_NO_ARPA 32
 /* bits 6..12: NW_AWDL_OMIT_* (chanseq, election, election v2, data path, service params, version, service TLVs) */
 #define NW_AWDL_RXCFG_OMIT_SHIFT 6
-#define NW_AWDL_RXCFG_MAX 8191
+/* bit 13: monitor vdev started only during ROCs on AWDL channels off en0's */
+#define NW_AWDL_RXCFG_MON_DUTY 8192
+#define NW_AWDL_RXCFG_MAX 16383
 #define NW_AWDL_MON_VDEV_RECHECK_MS 5000u
 #define NW_AWDL_RXCFG_HOLD_MS 60000u
 int nw_awdl_data_rx_hook(const uint8_t *frame, size_t len,
