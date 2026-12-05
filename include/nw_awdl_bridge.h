@@ -41,6 +41,7 @@ void nw_awdl_mon_stat_hook(uint32_t ppdu, uint32_t mpdu);
 void nw_awdl_mon_dbg(uint32_t idx, uint32_t val);
 int nw_awdl_rxcfg_variant(void);
 int nw_awdl_rxcfg_md_data(void);
+int nw_awdl_rxcfg_reinject(void);
 /* Diagnostic RXDMA ring selection variant: set=0 reads, set=1 writes value (0..NW_AWDL_RXCFG_MAX);
  * a non-zero variant reverts to 0 after NW_AWDL_RXCFG_HOLD_MS. Returns the variant or -errno. */
 int nw_awdl_diag_rxcfg(int set, int value);
@@ -55,7 +56,9 @@ int nw_awdl_diag_rxcfg(int set, int value);
 #define NW_AWDL_RXCFG_OMIT_SHIFT 6
 /* bit 13: monitor vdev started only during ROCs on AWDL channels off en0's */
 #define NW_AWDL_RXCFG_MON_DUTY 8192
-#define NW_AWDL_RXCFG_MAX 16383
+/* bit 14: drop non-AWDL monitor-ring MSDUs instead of passing them to the normal RX path */
+#define NW_AWDL_RXCFG_NO_REINJECT 16384
+#define NW_AWDL_RXCFG_MAX 32767
 #define NW_AWDL_MON_VDEV_RECHECK_MS 5000u
 #define NW_AWDL_RXCFG_HOLD_MS 60000u
 int nw_awdl_data_rx_hook(const uint8_t *frame, size_t len,

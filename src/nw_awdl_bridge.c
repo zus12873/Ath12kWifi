@@ -94,8 +94,8 @@ struct nw_awdl_runtime {
   uint32_t tx_submit_ok, tx_submit_err;
   uint32_t tx_compl_ok, tx_compl_err, tx_compl_last_status;
   uint32_t mon_ppdu, mon_mpdu;
-  /* Monitor-path diagnostics (nw_awdl_mon_dbg): [0..19] counters, [20..31] last values. */
-  uint32_t mon_dbg[32];
+  /* Monitor-path diagnostics (nw_awdl_mon_dbg): [0..19] and [32..39] counters, [20..31] last values. */
+  uint32_t mon_dbg[40];
   /* RXDMA ring selection variant under test (kern.unixnu_awdl_rxcfg); reverts to 0 at expiry. */
   int rxcfg;
   bool rxcfg_dirty;
@@ -691,14 +691,20 @@ void nw_awdl_mon_stat_hook(uint32_t ppdu, uint32_t mpdu) {
 
 void nw_awdl_mon_dbg(uint32_t idx, uint32_t val) {
   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
-  if (!rt || idx >= 32u) return;
-  if (idx < 20u) __atomic_fetch_add(&rt->mon_dbg[idx], val, __ATOMIC_RELAXED);
+  if (!rt || idx >= 40u) return;
+  if (idx < 20u || idx >= 32u) __atomic_fetch_add(&rt->mon_dbg[idx], val, __ATOMIC_RELAXED);
   else __atomic_store_n(&rt->mon_dbg[idx], val, __ATOMIC_RELAXED);
 }
 
 int nw_awdl_rxcfg_md_data(void) {
   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
   return rt ? ((READ_ONCE(rt->rxcfg) & NW_AWDL_RXCFG_MD_DATA) != 0) : 0;
+}
+
+/* Monitor-ring MSDUs that are not AWDL go to the normal RX path unless kern.unixnu_awdl_rxcfg bit 14 is set. */
+int nw_awdl_rxcfg_reinject(void) {
+  struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+  return rt ? ((READ_ONCE(rt->rxcfg) & NW_AWDL_RXCFG_NO_REINJECT) == 0) : 1;
 }
 
 int nw_awdl_rxcfg_variant(void) {
@@ -1221,14 +1227,15 @@ void nw_awdl_bridge_step(void) {
            d_tx_cok, d_tx_cerr,
            d_tx_psf, d_rx_psf, d_tx_mif, d_rx_mif, d_tx_data, d_rx_data,
            d_mgmt_tot, d_mgmt_act, d_mgmt_apl, d_mon_ppdu, d_mon_mpdu);
-    uint32_t m[32];
-    for (unsigned i = 0; i < 32u; i++) m[i] = __atomic_load_n(&rt->mon_dbg[i], __ATOMIC_RELAXED);
+    uint32_t m[40];
+    for (unsigned i = 0; i < 40u; i++) m[i] = __atomic_load_n(&rt->mon_dbg[i], __ATOMIC_RELAXED);
     lx_log(6, "awdl: md1 pk=%u z=%u du=%u nm=%u ns=%u bm=%u ho=%u dr=%u pa=%u sk=%u br=%u",
            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10]);
     lx_log(6, "awdl: md2 dv=%u a=%u d=%u o=%u rj=%u ss=%u hp=%u tp=%u c=%d",
            m[11], m[12], m[13], m[14], m[15], m[16], m[23], m[24], rxcfg_now);
     lx_log(6, "awdl: md3 mp=%x sp=%x ec=%u dc=%u pr=%u fl=%u du=%u/%u/%u e%u",
            m[20], m[21], m[22], m[25], m[26], m[27], m[17], m[18], m[19], m[29]);
+    lx_log(6, "awdl: md4 ri=%u/%u raw=%u dec=%u fc=%04x", m[32], m[33], m[34], m[35], m[28]);
     lx_log(6, "awdl: sp aw=%u td=%u nc=%u c4=%u c1=%u our=%u rs=%u/%u ex=%u",
            d_sp_aw, d_sp_td, d_sp_nc, d_sp_c4, d_sp_c1, d_sp_our, d_rs, d_rs_sup, d_pexp);
   }
