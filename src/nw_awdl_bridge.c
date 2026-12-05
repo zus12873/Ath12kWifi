@@ -82,6 +82,8 @@ struct nw_awdl_runtime {
   bool last_enabled;
   bool last_is_master;
   uint8_t last_peer_count;
+  /* peers_added + peers_expired at the last state_changed: a peer replaced by another leaves peer_count unchanged. */
+  uint32_t last_peer_events;
   uint32_t last_slot_freq;
   uint32_t tx_err_logged;
   uint64_t last_offchan_roc_end_ms;
@@ -1192,12 +1194,15 @@ void nw_awdl_bridge_step(void) {
   /* Track slot_freq silently: firing state_changed on every 16 ms AW slot flip
    * causes a ~60 Hz SHENG_A80211_EV_AWDL_SYNC_STATE storm in airportd/wifip2pd. */
   rt->last_slot_freq = slot_freq;
+  const uint32_t peer_events = rt->proto.stats.peers_added + rt->proto.stats.peers_expired;
   if (rt->proto.enabled != rt->last_enabled ||
       is_master != rt->last_is_master ||
-      rt->proto.peer_count != rt->last_peer_count) {
+      rt->proto.peer_count != rt->last_peer_count ||
+      peer_events != rt->last_peer_events) {
     rt->last_enabled = rt->proto.enabled;
     rt->last_is_master = is_master;
     rt->last_peer_count = rt->proto.peer_count;
+    rt->last_peer_events = peer_events;
     if (g_awdl_events.state_changed) {
       awdl_fill_status_locked(rt, &snap);
       state_cb = g_awdl_events.state_changed;
