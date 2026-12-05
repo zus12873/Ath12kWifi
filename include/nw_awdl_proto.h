@@ -188,7 +188,7 @@ struct nw_awdl_proto {
   uint8_t self_mac[6];
   uint8_t self_ipv6_ll[16];
   char country_code[2];
-  char hostname[32];
+  char hostname[64]; /* ARPA (0x10) host label, at most 63 bytes; set from the board's 0x10 service TLV */
   uint16_t action_seq;
   uint16_t data_seq;
   uint16_t aw_seq;

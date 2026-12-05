@@ -339,11 +339,44 @@ int nw_awdl_proto_set_service_tlvs(struct nw_awdl_proto *proto, const uint8_t *t
   if (len > 0u) {
     if (!tlvs || nw_awdl_validate_tlvs(tlvs, len, NULL) != 0) return -1;
   }
-  bool changed = (proto->service_tlv_len != (uint16_t)len) ||
-                 (len > 0u && memcmp(proto->service_tlvs, tlvs, len) != 0);
-  if (len > 0u) {
-    memcpy(proto->service_tlvs, tlvs, len);
+  /* The board passes the ARPA TLV (0x10: flags, one host label, 0xc00c) along with the services: it supplies the
+   * host name for the MIF's own ARPA TLV and is not sent again as a service. A malformed one is dropped.
+   * First pass: host name, and whether the remaining TLVs differ from what is stored; second pass copies them. */
+  size_t kept_len = 0u;
+  bool changed = false;
+  for (size_t off = 0u; off + NW_AWDL_TLV_HDR_LEN <= len;) {
+    uint16_t vl = (uint16_t)(tlvs[off + 1u] | (tlvs[off + 2u] << 8));
+    size_t rec = NW_AWDL_TLV_HDR_LEN + (size_t)vl;
+    if (tlvs[off] == NW_AWDL_TLV_ARPA) {
+      const uint8_t *v = tlvs + off + NW_AWDL_TLV_HDR_LEN;
+      size_t hl = vl >= 2u ? v[1] : 0u;
+      if (vl >= 5u && hl >= 1u && hl < sizeof(proto->hostname) && vl == 4u + hl && v[2u + hl] == 0xc0u &&
+          v[3u + hl] == 0x0cu) {
+        memcpy(proto->hostname, v + 2u, hl);
+        proto->hostname[hl] = '\0';
+      }
+    } else {
+      if (!changed && (kept_len + rec > proto->service_tlv_len ||
+                       memcmp(proto->service_tlvs + kept_len, tlvs + off, rec) != 0)) {
+        changed = true;
+      }
+      kept_len += rec;
+    }
+    off += rec;
   }
+  if (kept_len != proto->service_tlv_len) changed = true;
+  if (changed) {
+    size_t w = 0u;
+    for (size_t off = 0u; off + NW_AWDL_TLV_HDR_LEN <= len;) {
+      size_t rec = NW_AWDL_TLV_HDR_LEN + (size_t)(uint16_t)(tlvs[off + 1u] | (tlvs[off + 2u] << 8));
+      if (tlvs[off] != NW_AWDL_TLV_ARPA) {
+        memmove(proto->service_tlvs + w, tlvs + off, rec);
+        w += rec;
+      }
+      off += rec;
+    }
+  }
+  len = kept_len;
   proto->service_tlv_len = (uint16_t)len;
   if (changed || len == 0u) {
     proto->service_tlv_cursor = 0u;
@@ -1107,9 +1140,9 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
    * logged "AWDL AF parse error ... reason=1" for runs of our frames, recovering on the occasional PSF.
    * omit_arpa (diagnostic) leaves the TLV out. */
   if (subtype == NW_AWDL_SUBTYPE_MIF && proto->hostname[0] != '\0' && !proto->omit_arpa) {
-    size_t hlen = strlen(proto->hostname);
-    if (hlen > 31u) hlen = 31u;
-    uint8_t arpa[36];
+    size_t hlen = 0u;
+    while (hlen + 1u < sizeof(proto->hostname) && proto->hostname[hlen] != '\0') hlen++;
+    uint8_t arpa[4u + sizeof(proto->hostname)];
     arpa[0] = 0x03u; /* ARPA flags */
     arpa[1] = (uint8_t)hlen;
     memcpy(arpa + 2u, proto->hostname, hlen);

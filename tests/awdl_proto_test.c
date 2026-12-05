@@ -879,6 +879,63 @@ static void test_mif_arpa_tlv(void) {
   CHECK(find_meta_tlv(frame, &meta, NW_AWDL_TLV_ARPA, &l) == NULL);
 }
 
+/* The board passes the ARPA TLV (built from wifip2pd's ip6.arpa PTR record, whose target is the host the AirDrop SRV
+ * record points at) with the service TLVs. It becomes the MIF's only 0x10 and is not repeated among the services. */
+static int count_meta_tlvs(const uint8_t *frame, const struct nw_awdl_rx_meta *meta, uint8_t type) {
+  int n = 0;
+  size_t off = meta->tlv_offset;
+  while (off + 3u <= meta->tlv_offset + meta->tlv_len) {
+    uint16_t l = (uint16_t)(frame[off + 1u] | (frame[off + 2u] << 8));
+    if (frame[off] == type) n++;
+    off += 3u + l;
+  }
+  return n;
+}
+
+static void test_service_tlvs_carry_the_arpa_host(void) {
+  const uint8_t mac[6] = {0x02, 0x44, 0x55, 0x66, 0x77, 0x89};
+  struct nw_awdl_proto p;
+  CHECK(nw_awdl_proto_init(&p, mac, 0u) == 0);
+  nw_awdl_proto_set_enabled(&p, true, NW_AWDL_OPER_MODE_AUTO, 0u);
+  const char host[] = "0123abcd-0000-4000-8000-0123456789ab"; /* 36 characters, like wifip2pd's UUID host */
+  const size_t hlen = sizeof(host) - 1u;
+  uint8_t blob[128];
+  size_t n = 0;
+  blob[n++] = NW_AWDL_TLV_ARPA;
+  blob[n++] = (uint8_t)(4u + hlen);
+  blob[n++] = 0u;
+  blob[n++] = 0x03u;
+  blob[n++] = (uint8_t)hlen;
+  memcpy(blob + n, host, hlen);
+  n += hlen;
+  blob[n++] = 0xc0u;
+  blob[n++] = 0x0cu;
+  /* An on-air PTR record: _airdrop._tcp.local -> instance "123456789abc". */
+  static const uint8_t ptr[] = {0x02, 0x16, 0x00, 0x03, 0x00, 0xc0, 0x07, 0x0c, 0x0d, 0x00, 0x00, 0x00, 0x0c,
+                                '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c'};
+  memcpy(blob + n, ptr, sizeof(ptr));
+  n += sizeof(ptr);
+  CHECK(nw_awdl_proto_set_service_tlvs(&p, blob, n) == 0);
+  CHECK(strcmp(p.hostname, host) == 0);
+  CHECK(p.service_tlv_len == sizeof(ptr) && memcmp(p.service_tlvs, ptr, sizeof(ptr)) == 0);
+  uint8_t frame[NW_AWDL_MAX_FRAME_LEN];
+  size_t flen = 0;
+  struct nw_awdl_rx_meta meta;
+  CHECK(nw_awdl_proto_build_mif(&p, 1000000ULL, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, 1000000ULL, &meta) == NW_MGMT_RX_AWDL_MIF);
+  uint16_t l = 0;
+  const uint8_t *v = find_meta_tlv(frame, &meta, NW_AWDL_TLV_ARPA, &l);
+  CHECK(v != NULL && l == 4u + hlen);
+  CHECK(v && v[0] == 0x03u && v[1] == hlen && memcmp(v + 2, host, hlen) == 0 && v[2u + hlen] == 0xc0u && v[3u + hlen] == 0x0cu);
+  CHECK(count_meta_tlvs(frame, &meta, NW_AWDL_TLV_ARPA) == 1);
+  /* Without a 0x10 the host name stays; a malformed 0x10 is dropped and changes nothing. */
+  CHECK(nw_awdl_proto_set_service_tlvs(&p, ptr, sizeof(ptr)) == 0);
+  CHECK(strcmp(p.hostname, host) == 0);
+  uint8_t bad[] = {NW_AWDL_TLV_ARPA, 0x05, 0x00, 0x03, 0x03, 'a', 'b', 'c'}; /* no closing 0xc00c */
+  CHECK(nw_awdl_proto_set_service_tlvs(&p, bad, sizeof(bad)) == 0);
+  CHECK(strcmp(p.hostname, host) == 0 && p.service_tlv_len == 0u);
+}
+
 int main(void) {
   test_channel_and_eui64_helpers();
   test_election_tie_breakers_and_rssi_gate();
@@ -889,6 +946,7 @@ int main(void) {
   test_aw_clock_follows_parent();
   test_adopted_chanseq_slot0_never_empty();
   test_custom_chanseq_slot0_never_empty();
+  test_service_tlvs_carry_the_arpa_host();
   test_mif_arpa_tlv();
   printf("PASS: awdl_proto_test (%d checks)\n", g_checks);
   return 0;
