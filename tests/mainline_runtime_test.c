@@ -627,6 +627,40 @@ static void awdl_live_bridge_bugs_bcd_regression(struct net_device *dev) {
   nw_mainline_run();
   assert(interfaces == 1 && p2p_roc.state == NW_ROC_IDLE && !hw_roc_running && warn_count == 0);
 
+  /* AWDL-only mode (rxcfg bit 15): en0 is still not associated, yet AWDL hops again and keeps a monitor vdev up
+   * on channel 149 (there is no channel context). The setting outlives an awdl0 sleep (a new runtime) and goes
+   * away when Wi-Fi is switched off, which brings back the hold. */
+  awdl_mon_vdev_mode_n = 0;
+  assert(nw_awdl_diag_rxcfg(1, NW_AWDL_RXCFG_AWDL_ONLY) == NW_AWDL_RXCFG_AWDL_ONLY);
+  nw_mainline_run();
+  nw_mainline_run();
+  nw_mainline_run();
+  assert(interfaces == 2 && p2p_roc.state != NW_ROC_IDLE && warn_count == 0);
+  {
+    bool solo = false;
+    for (unsigned k = 0; k < awdl_mon_vdev_mode_n; k++)
+      if (awdl_mon_vdev_modes[k] == (int)(NW_AWDL_MON_VDEV_SOLO | NW_AWDL_ONLY_MON_FREQ_MHZ)) solo = true;
+    assert(solo);
+  }
+  assert(!nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL));
+  nw_mainline_run();
+  assert(nw_awdl_diag_rxcfg(0, 0) == (NW_AWDL_RXCFG_AWDL_ONLY | NW_AWDL_RXCFG_STICKY));
+  assert(!nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, NULL));
+  nw_mainline_run();
+  assert(nw_awdl_diag_rxcfg(0, 0) == (NW_AWDL_RXCFG_AWDL_ONLY | NW_AWDL_RXCFG_STICKY));
+  nw_mainline_run();
+  nw_mainline_run();
+  assert(interfaces == 2 && p2p_roc.state != NW_ROC_IDLE);
+  nw_wifi_power(0);
+  nw_mainline_run();
+  assert(nw_awdl_diag_rxcfg(0, 0) == 0);
+  nw_wifi_power(1);
+  nw_mainline_run();
+  nw_mainline_run();
+  nw_mainline_run();
+  assert(interfaces == 1 && p2p_roc.state == NW_ROC_IDLE && !hw_roc_running && warn_count == 0);
+  awdl_mon_vdev_mode_n = 0;
+
   /* Clean AWDL disable + control detach leaves zero leaks and balanced start/stop. */
   assert(!nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL));
   nw_mainline_run();

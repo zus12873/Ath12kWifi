@@ -418,6 +418,8 @@ void nw_wifi_power(int enabled) {
   sync_p2p_coex_locked();
   if (!enabled) request_p2p_preempt_locked(NW_ROC_END_PREEMPT_SLEEP);
   lx_shared_spin_unlock(&boundary_lock);
+  /* switching Wi-Fi off is the way out of the AWDL-only diagnostic mode */
+  if (!enabled) nw_awdl_bridge_radio_off();
 }
 int nw_wifi_bss_count(void) { lx_shared_spin_lock(&boundary_lock); unsigned count = bss_count; lx_shared_spin_unlock(&boundary_lock); return count; }
 int nw_wifi_bss_get(int index, struct nw_bss_info *out) {

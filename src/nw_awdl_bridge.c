@@ -689,6 +689,25 @@ void nw_awdl_mon_stat_hook(uint32_t ppdu, uint32_t mpdu) {
   if (mpdu) __atomic_fetch_add(&rt->mon_mpdu, mpdu, __ATOMIC_RELAXED);
 }
 
+/* A kern.unixnu_awdl_rxcfg value with the AWDL-only bit outlives the runtime (awdl0 sleeps and wakes) until it is
+ * written again or the radio is switched off; each new runtime starts with it. Under g_awdl_lock. */
+static int g_awdl_rxcfg_keep;
+
+void nw_awdl_bridge_radio_off(void) {
+  if (!g_awdl_lock_init) return;
+  lx_shared_spin_lock(&g_awdl_lock);
+  int had = g_awdl_rxcfg_keep;
+  g_awdl_rxcfg_keep = 0;
+  struct nw_awdl_runtime *rt = g_awdl_rt;
+  if (rt && (rt->rxcfg & NW_AWDL_RXCFG_AWDL_ONLY)) {
+    rt->rxcfg = 0;
+    rt->rxcfg_dirty = true;
+    had = 1;
+  }
+  lx_shared_spin_unlock(&g_awdl_lock);
+  if (had) lx_log(6, "awdl: awdl-only mode cleared (radio off)");
+}
+
 void nw_awdl_mon_dbg(uint32_t idx, uint32_t val) {
   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
   if (!rt || idx >= 40u) return;
@@ -717,14 +736,19 @@ int nw_awdl_diag_rxcfg(int set, int value) {
   if (set && (value < 0 || value > NW_AWDL_RXCFG_MAX)) return -EINVAL;
   int cur = -ENOENT;
   lx_shared_spin_lock(&g_awdl_lock);
+  if (set) g_awdl_rxcfg_keep = (value & NW_AWDL_RXCFG_AWDL_ONLY) ? (value | NW_AWDL_RXCFG_STICKY) : 0;
   struct nw_awdl_runtime *rt = g_awdl_rt;
   if (rt) {
     if (set) {
       rt->rxcfg = value;
-      rt->rxcfg_expire_ms = (value & NW_AWDL_RXCFG_STICKY) ? UINT64_MAX : lx_now_ms() + NW_AWDL_RXCFG_HOLD_MS;
+      rt->rxcfg_expire_ms = (value & (NW_AWDL_RXCFG_STICKY | NW_AWDL_RXCFG_AWDL_ONLY)) ? UINT64_MAX
+                                                                                    : lx_now_ms() + NW_AWDL_RXCFG_HOLD_MS;
       rt->rxcfg_dirty = true;
     }
     cur = rt->rxcfg;
+  } else if (g_awdl_rxcfg_keep || set) {
+    /* no runtime (awdl0 asleep): an AWDL-only value waits for the next one; anything else just clears it */
+    cur = g_awdl_rxcfg_keep;
   }
   lx_shared_spin_unlock(&g_awdl_lock);
   return cur;
@@ -890,6 +914,11 @@ static void awdl_apply_config_if_needed(void) {
     }
 
     lx_shared_spin_lock(&g_awdl_lock);
+    if (g_awdl_rxcfg_keep) {
+      rt->rxcfg = g_awdl_rxcfg_keep;
+      rt->rxcfg_expire_ms = UINT64_MAX;
+      rt->rxcfg_dirty = true;
+    }
     WRITE_ONCE(g_awdl_rt, rt);
     lx_shared_spin_unlock(&g_awdl_lock);
     nw_awdl_rx_hook_bind(&rt->mgmt_rx);
@@ -1248,9 +1277,14 @@ void nw_awdl_bridge_step(void) {
    *   mode 2: mode 1 + MD/MO unassociated data frames, only while peers exist AND a ROC holds the radio on an
    *           AWDL channel other than en0's. With the monitor vdev up, MO data on the home channel is every
    *           other station's traffic in the BSS, which floods the shared RX buffers and stalls en0. */
+  /* AWDL-only (kern.unixnu_awdl_rxcfg bit 15): while the radio is on and en0 is neither associated nor joining,
+   * AWDL keeps hopping and a monitor vdev stays up, so Apple peers' frames are received; there is no station
+   * traffic for the monitor vdev to take away. Joining a network or switching the radio off ends it. */
+  bool awdl_only = (rxcfg_now & NW_AWDL_RXCFG_AWDL_ONLY) != 0 && coex.radio_enabled && !coex.sleeping &&
+                   !coex.connected && !coex.authenticating;
   bool on_awdl_channel = rt->hw_roc_active && rt->hw_roc_ready && rt->hw_roc_freq_mhz != 0u &&
-                         rt->hw_roc_freq_mhz != rt->last_home_freq_mhz;
-  int want_rx_mode = (peer_count > 0u && on_awdl_channel) ? 2 : 1;
+                         (awdl_only || rt->hw_roc_freq_mhz != rt->last_home_freq_mhz);
+  int want_rx_mode = (peer_count > 0u && (on_awdl_channel || awdl_only)) ? 2 : 1;
   if (rt->p2p_started) {
     awdl_hw_set_rx_filter(rt, want_rx_mode);
   }
@@ -1259,17 +1293,20 @@ void nw_awdl_bridge_step(void) {
    *          own traffic (cd88s..cd88y), so it is a diagnostic.
    *   bit 13 (duty-cycled): created once, started while a ROC holds the radio on an AWDL channel other than
    *          en0's (en0 receives nothing then anyway) and stopped as soon as the ROC ends.
-   * Modes passed to the RX filter callback: 16 delete, 17 continuous up, 18 create, 19 start, 20 stop. */
+   *   AWDL-only: up while awdl_only holds, on en0's channel context if there is one, otherwise on channel 149.
+   * Modes passed to the RX filter callback: 16 delete, 17 continuous up, 18 create, 19 start, 20 stop,
+   * NW_AWDL_MON_VDEV_SOLO | freq: continuous up, on freq when there is no channel context. */
   {
     nw_awdl_hw_rx_filter_fn fn = READ_ONCE(g_awdl_rx_filter_fn);
     void *ctx = READ_ONCE(g_awdl_rx_filter_ctx);
-    bool cont = rt->p2p_started && coex.connected && (rxcfg_now & NW_AWDL_RXCFG_MONVDEV) != 0;
+    bool solo = rt->p2p_started && awdl_only;
+    bool cont = solo || (rt->p2p_started && coex.connected && (rxcfg_now & NW_AWDL_RXCFG_MONVDEV) != 0);
     bool duty = !cont && rt->p2p_started && coex.connected && (rxcfg_now & NW_AWDL_RXCFG_MON_DUTY) != 0;
     int rc = 0;
     if (cont) {
       if (!rt->mon_vdev_up || now_ms - rt->mon_vdev_check_ms >= NW_AWDL_MON_VDEV_RECHECK_MS) {
-        rc = fn ? fn(ctx, 17) : -EOPNOTSUPP;
-        if (!rt->mon_vdev_up || rc != 0) lx_log(6, "awdl: monvdev 1 rc %d", rc);
+        rc = fn ? fn(ctx, solo ? (int)(NW_AWDL_MON_VDEV_SOLO | NW_AWDL_ONLY_MON_FREQ_MHZ) : 17) : -EOPNOTSUPP;
+        if (!rt->mon_vdev_up || rc != 0) lx_log(6, "awdl: monvdev %s rc %d", solo ? "awdl-only" : "1", rc);
         if (!rt->mon_vdev_up && rc == 0) rt->rx_filter_mode = -1;
         rt->mon_vdev_up = rc == 0;
         rt->mon_vdev_created = rc == 0;
@@ -1318,7 +1355,7 @@ void nw_awdl_bridge_step(void) {
    * joining). A ROC owns the firmware scan engine, so airportd's reconnect scans fail with EBUSY before the
    * coex guard ever sees them as scanning; with AWDL hopping in step with its peers the STA never rejoined
    * (cd88t-cd88v). AWDL hops again once en0 is back up. */
-  if (!coex.connected) {
+  if (!coex.connected && !awdl_only) {
     if (!rt->sta_hold) {
       rt->sta_hold = true;
       lx_log(6, "awdl: roc held, en0 not associated");
@@ -1330,7 +1367,7 @@ void nw_awdl_bridge_step(void) {
   }
   if (rt->sta_hold) {
     rt->sta_hold = false;
-    lx_log(6, "awdl: roc resumed, en0 associated");
+    lx_log(6, awdl_only ? "awdl: roc resumed, awdl-only mode" : "awdl: roc resumed, en0 associated");
   }
 
   uint32_t target_freq = slot_freq;

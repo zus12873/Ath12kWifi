@@ -1,11 +1,9 @@
 --- a/mac.c
 +++ b/mac.c
-@@ -14984,8 +14984,139 @@
- 				ath12k_err(ar->ab, "failed to teardown MLO: %d\n", ret);
- 				break;
+@@ -14986,8 +14986,162 @@
  			}
-+		}
-+	}
+ 		}
+ 	}
 +}
 +
 +/* WCN7850 DMAs foreign-BSSID ("monitor other") MPDUs, such as AWDL action and data frames, into the
@@ -15,7 +13,8 @@
 + * stay in charge and mac80211 sees no monitor interface. While it is up en0 stops receiving its own
 + * traffic, so the AWDL worker can keep it created and start it only while a ROC holds the radio off en0.
 + * Modes: 16 stop + delete, 17 created and started on the current channel, 18 created, 19 started
-+ * (created first if needed), 20 stopped (stays created). */
++ * (created first if needed), 20 stopped (stays created), 0x10000 | freq: as 17, on freq (MHz, 20 MHz wide)
++ * when there is no channel context (the AWDL-only mode, with en0 not associated). */
 +static int ath12k_awdl_mon_vdev = -1;
 +static u32 ath12k_awdl_mon_freq;
 +
@@ -46,8 +45,8 @@
 +	ab->free_vdev_map |= 1LL << vdev_id;
 +	ar->num_created_vdevs--;
 +	ath12k_awdl_mon_vdev = -1;
-+}
-+
+ }
+ 
 +static int ath12k_awdl_mon_vdev_create(struct ath12k *ar)
 +{
 +	struct ath12k_base *ab = ar->ab;
@@ -91,8 +90,16 @@
 +{
 +	struct ath12k_mac_get_any_chanctx_conf_arg arg = {};
 +	struct ath12k *ar = ab->pdevs[0].ar;
++	struct cfg80211_chan_def *use;
++	struct cfg80211_chan_def solo_def = {};
 +	struct ieee80211_hw *hw;
++	u32 solo_freq = 0;
 +	int ret = 0;
++
++	if (mode >= 0x10000) {
++		solo_freq = mode & 0xffff;
++		mode = 17;
++	}
 +
 +	if (!ar)
 +		return -ENODEV;
@@ -112,39 +119,55 @@
 +	case 19:
 +		arg.ar = ar;
 +		ieee80211_iter_chan_contexts_atomic(hw, ath12k_mac_get_any_chanctx_conf_iter, &arg);
-+		if (!arg.chanctx_conf) {
++		if (arg.chanctx_conf) {
++			use = &arg.chanctx_conf->def;
++		} else if (solo_freq) {
++			struct ieee80211_channel *chan = ieee80211_get_channel(hw->wiphy, solo_freq);
++
++			if (!chan || (chan->flags & IEEE80211_CHAN_DISABLED)) {
++				ath12k_awdl_mon_vdev_delete(ar);
++				ret = -EINVAL;
++				break;
++			}
++			solo_def.chan = chan;
++			solo_def.width = NL80211_CHAN_WIDTH_20;
++			solo_def.center_freq1 = chan->center_freq;
++			use = &solo_def;
++		} else {
 +			ath12k_awdl_mon_vdev_delete(ar);
 +			ret = -ENOLINK;
 +			break;
 +		}
 +		if (ath12k_awdl_mon_freq) {
-+			if (ath12k_awdl_mon_freq == arg.chanctx_conf->def.chan->center_freq)
++			if (ath12k_awdl_mon_freq == use->chan->center_freq)
 +				break;
 +			ath12k_awdl_mon_vdev_stop(ar);
 +		}
 +		ret = ath12k_awdl_mon_vdev_create(ar);
 +		if (ret)
 +			break;
-+		ret = ath12k_mac_monitor_vdev_start(ar, ath12k_awdl_mon_vdev, &arg.chanctx_conf->def);
++		ret = ath12k_mac_monitor_vdev_start(ar, ath12k_awdl_mon_vdev, use);
 +		if (ret) {
 +			ath12k_awdl_mon_vdev_delete(ar);
 +			break;
- 		}
-+		ath12k_awdl_mon_freq = arg.chanctx_conf->def.chan->center_freq;
++		}
++		ath12k_awdl_mon_freq = use->chan->center_freq;
 +		break;
 +	default:
 +		ret = -EINVAL;
- 	}
++	}
 +	wiphy_unlock(hw->wiphy);
 +	return ret;
- }
- 
++}
++
  static int ath12k_awdl_rx_filter_cb(void *hw_ctx, int mode)
-@@ -14995,6 +15126,9 @@
+ {
+ 	struct ath12k_base *ab = hw_ctx;
+@@ -14995,6 +15149,9 @@
  								int mode);
  	if (!ab || ab->hw_params->rxdma1_enable || !ab->hw_params->rx_mac_buf_ring)
  		return 0;
-+	/* modes 16..20: AWDL monitor vdev (see ath12k_awdl_mon_vdev_cb) */
++	/* modes 16..20 and 0x10000 | freq: AWDL monitor vdev (see ath12k_awdl_mon_vdev_cb) */
 +	if (mode >= 16)
 +		return ath12k_awdl_mon_vdev_cb(ab, mode);
  	return ath12k_dp_rxdma_ring_sel_config_wcn7850_awdl(ab, mode);
