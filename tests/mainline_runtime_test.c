@@ -131,8 +131,14 @@ static int mock_cancel_remain_on_channel(struct ieee80211_hw *hw, struct ieee802
   }
   return 0;
 }
+static int awdl_mon_vdev_state;
 static int mock_awdl_rx_filter(void *ctx, int mode) {
   (void)ctx;
+  /* Modes 16/17 drive the standalone monitor vdev, not the ring selection. */
+  if (mode >= 16) {
+    awdl_mon_vdev_state = mode & 1;
+    return 0;
+  }
   awdl_rx_filter_calls++;
   awdl_rx_filter_state = mode;
   return 0;
@@ -970,8 +976,8 @@ static void awdl_cd88n_airdrop_discovery_regression(struct net_device *dev) {
   nw_wifi_awdl_status_get(&st);
   assert(st.tx_mif > mif_before);
 
-  /* Peer expiry drops RXDMA filter back 2 -> 1 cleanly. */
-  ticks += 3500u;
+  /* Peer expiry (5 s) drops RXDMA filter back 2 -> 1 cleanly. */
+  ticks += 5500u;
   if (hw_roc_running) simulate_hw_roc_expire();
   nw_mainline_run();
   nw_wifi_awdl_status_get(&st);

@@ -43,9 +43,9 @@ int nw_awdl_rxcfg_variant(void);
 /* Diagnostic RXDMA ring selection variant: set=0 reads, set=1 writes value (0..NW_AWDL_RXCFG_MAX);
  * a non-zero variant reverts to 0 after NW_AWDL_RXCFG_HOLD_MS. Returns the variant or -errno. */
 int nw_awdl_diag_rxcfg(int set, int value);
-/* bits [1:0] RXDMA ring variant, bit 2 standalone monitor vdev, bit 3 no 60 s revert */
+/* bits [1:0] RXDMA ring variant, bit 2 no standalone monitor vdev, bit 3 no 60 s revert */
 #define NW_AWDL_RXCFG_RING_MASK 3
-#define NW_AWDL_RXCFG_MONVDEV 4
+#define NW_AWDL_RXCFG_NO_MONVDEV 4
 #define NW_AWDL_RXCFG_STICKY 8
 #define NW_AWDL_RXCFG_MAX 15
 #define NW_AWDL_MON_VDEV_RECHECK_MS 5000u

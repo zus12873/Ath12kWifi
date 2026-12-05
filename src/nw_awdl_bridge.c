@@ -1050,6 +1050,8 @@ void nw_awdl_bridge_step(void) {
   uint32_t d_tx_data = 0u, d_rx_data = 0u;
   uint32_t d_mgmt_tot = 0u, d_mgmt_act = 0u, d_mgmt_apl = 0u;
   uint32_t d_tx_cok = 0u, d_tx_cerr = 0u;
+  uint32_t d_sp_aw = 0u, d_sp_td = 0u, d_sp_nc = 0u, d_sp_c4 = 0u, d_sp_c1 = 0u, d_sp_our = 0u;
+  uint32_t d_rs = 0u, d_rs_sup = 0u, d_pexp = 0u;
   void (*state_cb)(const struct nw_wifi_awdl_status *) = NULL;
   struct nw_wifi_awdl_status snap;
   lx_shared_spin_lock(&g_awdl_lock);
@@ -1134,6 +1136,15 @@ void nw_awdl_bridge_step(void) {
     d_mgmt_apl = rt->mgmt_rx.stats.rx_apple_vendor;
     d_tx_cok = rt->tx_compl_ok;
     d_tx_cerr = rt->tx_compl_err;
+    d_sp_aw = rt->proto.stats.last_rx_aw_seq;
+    d_sp_td = rt->proto.stats.last_rx_tx_down;
+    d_sp_nc = rt->proto.stats.last_rx_next_ch;
+    d_sp_c4 = rt->proto.stats.last_rx_c4;
+    d_sp_c1 = rt->proto.stats.last_rx_c1;
+    d_sp_our = rt->proto.stats.last_rx_our_ch;
+    d_rs = rt->proto.stats.resync_count;
+    d_rs_sup = rt->proto.stats.resync_suppressed;
+    d_pexp = rt->proto.stats.peers_expired;
   }
   lx_shared_spin_unlock(&g_awdl_lock);
 
@@ -1158,6 +1169,8 @@ void nw_awdl_bridge_step(void) {
            m[11], m[12], m[13], m[14], m[15], m[16], m[23], m[24], rxcfg_now);
     lx_log(6, "awdl: md3 mp=%x sp=%x ec=%u dc=%u pr=%u fl=%u",
            m[20], m[21], m[22], m[25], m[26], m[27]);
+    lx_log(6, "awdl: sp aw=%u td=%u nc=%u c4=%u c1=%u our=%u rs=%u/%u ex=%u",
+           d_sp_aw, d_sp_td, d_sp_nc, d_sp_c4, d_sp_c1, d_sp_our, d_rs, d_rs_sup, d_pexp);
   }
   if (rxcfg_reapply) {
     rt->rx_filter_mode = -1;
@@ -1170,10 +1183,10 @@ void nw_awdl_bridge_step(void) {
   if (rt->p2p_started) {
     awdl_hw_set_rx_filter(rt, want_rx_mode);
   }
-  /* Monitor vdev for foreign-BSSID MPDU DMA (kern.unixnu_awdl_rxcfg bit 2): bring it up/down on change and
+  /* Monitor vdev for foreign-BSSID MPDU DMA (on unless kern.unixnu_awdl_rxcfg bit 2): bring it up/down on change and
    * re-check every 5 s so it follows the home channel; re-apply the ring selection after it comes up. */
   {
-    bool want_mon = rt->p2p_started && (rxcfg_now & NW_AWDL_RXCFG_MONVDEV) != 0;
+    bool want_mon = rt->p2p_started && (rxcfg_now & NW_AWDL_RXCFG_NO_MONVDEV) == 0;
     if (want_mon != rt->mon_vdev_up ||
         (want_mon && now_ms - rt->mon_vdev_check_ms >= NW_AWDL_MON_VDEV_RECHECK_MS)) {
       nw_awdl_hw_rx_filter_fn fn = READ_ONCE(g_awdl_rx_filter_fn);
