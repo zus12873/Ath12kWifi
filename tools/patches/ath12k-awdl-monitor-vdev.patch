@@ -1,0 +1,120 @@
+--- a/mac.c
++++ b/mac.c
+@@ -14987,7 +14987,107 @@
+ 		}
+ 	}
+ }
++
++/* WCN7850 DMAs foreign-BSSID ("monitor other") MPDUs, such as AWDL action and data frames, into the
++ * monitor destination ring only while the firmware has a monitor vdev up; without one the monitor status
++ * ring still reports their PPDUs but the frames themselves never arrive. Keep a standalone monitor vdev on
++ * the current channel context for AWDL. ar->monitor_started stays false, so the AWDL ring selection and
++ * the AWDL interception in wifi7/dp_mon.c stay in charge and mac80211 sees no monitor interface.
++ * on = 1 brings it up (or moves it to the current channel), on = 0 takes it down. */
++static int ath12k_awdl_mon_vdev = -1;
++static u32 ath12k_awdl_mon_freq;
+ 
++static void ath12k_awdl_mon_vdev_down(struct ath12k *ar)
++{
++	struct ath12k_base *ab = ar->ab;
++	int vdev_id = ath12k_awdl_mon_vdev;
++
++	if (vdev_id < 0)
++		return;
++	if (ath12k_awdl_mon_freq) {
++		reinit_completion(&ar->vdev_setup_done);
++		if (!ath12k_wmi_vdev_stop(ar, vdev_id))
++			ath12k_mac_vdev_setup_sync(ar);
++		ath12k_wmi_vdev_down(ar, vdev_id);
++	}
++	reinit_completion(&ar->vdev_delete_done);
++	if (!ath12k_wmi_vdev_delete(ar, vdev_id))
++		wait_for_completion_timeout(&ar->vdev_delete_done,
++					    ATH12K_VDEV_DELETE_TIMEOUT_HZ);
++	ar->allocated_vdev_map &= ~(1LL << vdev_id);
++	ab->free_vdev_map |= 1LL << vdev_id;
++	ar->num_created_vdevs--;
++	ath12k_awdl_mon_vdev = -1;
++	ath12k_awdl_mon_freq = 0;
++}
++
++static int ath12k_awdl_mon_vdev_cb(struct ath12k_base *ab, int on)
++{
++	struct ath12k_mac_get_any_chanctx_conf_arg arg = {};
++	struct ath12k_wmi_vdev_create_arg varg = {};
++	struct ath12k *ar = ab->pdevs[0].ar;
++	struct ieee80211_hw *hw;
++	u8 mac[ETH_ALEN];
++	int vdev_id, ret = 0;
++
++	if (!ar)
++		return -ENODEV;
++	hw = ath12k_ar_to_hw(ar);
++	wiphy_lock(hw->wiphy);
++	arg.ar = ar;
++	if (on)
++		ieee80211_iter_chan_contexts_atomic(hw, ath12k_mac_get_any_chanctx_conf_iter,
++						    &arg);
++	if (!on || !arg.chanctx_conf) {
++		ath12k_awdl_mon_vdev_down(ar);
++		ret = on ? -ENOLINK : 0;
++		goto out;
++	}
++	if (ath12k_awdl_mon_vdev >= 0) {
++		if (ath12k_awdl_mon_freq == arg.chanctx_conf->def.chan->center_freq)
++			goto out;
++		ath12k_awdl_mon_vdev_down(ar);
++	}
++	if (!ab->free_vdev_map) {
++		ret = -EBUSY;
++		goto out;
++	}
++	vdev_id = __ffs64(ab->free_vdev_map);
++	varg.if_id = vdev_id;
++	varg.type = WMI_VDEV_TYPE_MONITOR;
++	varg.subtype = WMI_VDEV_SUBTYPE_NONE;
++	varg.pdev_id = ar->pdev->pdev_id;
++	varg.mbssid_flags = WMI_VDEV_MBSSID_FLAGS_NON_MBSSID_AP;
++	varg.if_stats_id = ATH12K_INVAL_VDEV_STATS_ID;
++	if (ar->pdev->cap.supported_bands & WMI_HOST_WLAN_2GHZ_CAP) {
++		varg.chains[NL80211_BAND_2GHZ].tx = ar->num_tx_chains;
++		varg.chains[NL80211_BAND_2GHZ].rx = ar->num_rx_chains;
++	}
++	if (ar->pdev->cap.supported_bands & WMI_HOST_WLAN_5GHZ_CAP) {
++		varg.chains[NL80211_BAND_5GHZ].tx = ar->num_tx_chains;
++		varg.chains[NL80211_BAND_5GHZ].rx = ar->num_rx_chains;
++	}
++	ether_addr_copy(mac, ar->mac_addr);
++	mac[0] |= 0x02;
++	mac[5] ^= 0x6d;
++	ret = ath12k_wmi_vdev_create(ar, mac, &varg);
++	if (ret)
++		goto out;
++	ar->allocated_vdev_map |= 1LL << vdev_id;
++	ab->free_vdev_map &= ~(1LL << vdev_id);
++	ar->num_created_vdevs++;
++	ath12k_awdl_mon_vdev = vdev_id;
++	ret = ath12k_mac_monitor_vdev_start(ar, vdev_id, &arg.chanctx_conf->def);
++	if (ret) {
++		ath12k_awdl_mon_vdev_down(ar);
++		goto out;
++	}
++	ath12k_awdl_mon_freq = arg.chanctx_conf->def.chan->center_freq;
++out:
++	wiphy_unlock(hw->wiphy);
++	return ret;
++}
++
+ static int ath12k_awdl_rx_filter_cb(void *hw_ctx, int mode)
+ {
+ 	struct ath12k_base *ab = hw_ctx;
+@@ -14995,6 +15095,9 @@
+ 								int mode);
+ 	if (!ab || ab->hw_params->rxdma1_enable || !ab->hw_params->rx_mac_buf_ring)
+ 		return 0;
++	/* mode 16/17: AWDL monitor vdev down/up (see ath12k_awdl_mon_vdev_cb) */
++	if (mode >= 16)
++		return ath12k_awdl_mon_vdev_cb(ab, mode & 1);
+ 	return ath12k_dp_rxdma_ring_sel_config_wcn7850_awdl(ab, mode);
+ }
+ 

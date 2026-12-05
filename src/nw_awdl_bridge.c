@@ -98,6 +98,8 @@ struct nw_awdl_runtime {
   int rxcfg;
   bool rxcfg_dirty;
   uint64_t rxcfg_expire_ms;
+  bool mon_vdev_up;
+  uint64_t mon_vdev_check_ms;
   uint64_t last_diag_log_ms;
 
   /* Bounded data RX ring (populated by nw_awdl_data_rx_hook, drained on worker) */
@@ -332,6 +334,12 @@ static bool awdl_hw_roc_has_tx_margin(const struct nw_awdl_runtime *rt,
 
 static void awdl_hw_teardown_p2p_device(struct nw_awdl_runtime *rt) {
   awdl_hw_set_rx_filter(rt, 0);
+  if (rt->mon_vdev_up) {
+    nw_awdl_hw_rx_filter_fn fn = READ_ONCE(g_awdl_rx_filter_fn);
+    void *ctx = READ_ONCE(g_awdl_rx_filter_ctx);
+    if (fn) (void)fn(ctx, 16);
+    rt->mon_vdev_up = false;
+  }
   struct cfg80211_registered_device *rdev = awdl_primary_rdev();
   if (rdev && rt->p2p_wdev) {
     rtnl_lock();
@@ -682,7 +690,7 @@ void nw_awdl_mon_dbg(uint32_t idx, uint32_t val) {
 
 int nw_awdl_rxcfg_variant(void) {
   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
-  return rt ? READ_ONCE(rt->rxcfg) : 0;
+  return rt ? (READ_ONCE(rt->rxcfg) & NW_AWDL_RXCFG_RING_MASK) : 0;
 }
 
 int nw_awdl_diag_rxcfg(int set, int value) {
@@ -694,7 +702,7 @@ int nw_awdl_diag_rxcfg(int set, int value) {
   if (rt) {
     if (set) {
       rt->rxcfg = value;
-      rt->rxcfg_expire_ms = lx_now_ms() + NW_AWDL_RXCFG_HOLD_MS;
+      rt->rxcfg_expire_ms = (value & NW_AWDL_RXCFG_STICKY) ? UINT64_MAX : lx_now_ms() + NW_AWDL_RXCFG_HOLD_MS;
       rt->rxcfg_dirty = true;
     }
     cur = rt->rxcfg;
@@ -1161,6 +1169,21 @@ void nw_awdl_bridge_step(void) {
   int want_rx_mode = (peer_count > 0u) ? 2 : 1;
   if (rt->p2p_started) {
     awdl_hw_set_rx_filter(rt, want_rx_mode);
+  }
+  /* Monitor vdev for foreign-BSSID MPDU DMA (kern.unixnu_awdl_rxcfg bit 2): bring it up/down on change and
+   * re-check every 5 s so it follows the home channel; re-apply the ring selection after it comes up. */
+  {
+    bool want_mon = rt->p2p_started && (rxcfg_now & NW_AWDL_RXCFG_MONVDEV) != 0;
+    if (want_mon != rt->mon_vdev_up ||
+        (want_mon && now_ms - rt->mon_vdev_check_ms >= NW_AWDL_MON_VDEV_RECHECK_MS)) {
+      nw_awdl_hw_rx_filter_fn fn = READ_ONCE(g_awdl_rx_filter_fn);
+      void *ctx = READ_ONCE(g_awdl_rx_filter_ctx);
+      int rc = fn ? fn(ctx, want_mon ? 17 : 16) : -EOPNOTSUPP;
+      if (want_mon != rt->mon_vdev_up || rc != 0) lx_log(6, "awdl: monvdev %d rc %d", want_mon ? 1 : 0, rc);
+      if (want_mon && !rt->mon_vdev_up && rc == 0) rt->rx_filter_mode = -1;
+      rt->mon_vdev_up = want_mon && rc == 0;
+      rt->mon_vdev_check_ms = now_ms;
+    }
   }
   awdl_notify_bt_coex((coex.radio_enabled && !coex.sleeping) ? ch6_active : 0);
   if (state_cb) {
