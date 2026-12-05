@@ -989,7 +989,8 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_SYNCPARAMS, sync_v, sizeof(sync_v)) != 0) return -1;
 
   /* 2. Channel Sequence TLV (0x12, 6 + 32 = 38 bytes, opclass encoding=3) */
-  if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_CHANSEQ, cs_v, sizeof(cs_v)) != 0) return -1;
+  if (!(proto->omit_mask & NW_AWDL_OMIT_CHANSEQ) &&
+      append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_CHANSEQ, cs_v, sizeof(cs_v)) != 0) return -1;
 
   /* 3. Election Parameters v1 TLV (0x05, 23 bytes; matches parseAwdlElectionParamsV1) */
   uint8_t el1[23];
@@ -1002,7 +1003,8 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   put_le32(el1 + 11u, proto->election.master_counter);
   put_le32(el1 + 15u, proto->election.master_metric);
   put_le32(el1 + 19u, proto->election.self_metric);
-  if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ELECTION, el1, sizeof(el1)) != 0) return -1;
+  if (!(proto->omit_mask & NW_AWDL_OMIT_ELECTION) &&
+      append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ELECTION, el1, sizeof(el1)) != 0) return -1;
 
   /* 4. Election Parameters v2 TLV (0x18, 40 bytes; matches buildAWDLElectionParamsVer2) */
   uint8_t el2[40];
@@ -1014,7 +1016,8 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   put_le32(el2 + 20u, proto->election.master_metric);
   put_le32(el2 + 24u, proto->election.self_metric);
   put_le32(el2 + 28u, proto->election.self_counter);
-  if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ELECTION_V2, el2, sizeof(el2)) != 0) return -1;
+  if (!(proto->omit_mask & NW_AWDL_OMIT_ELECTION_V2) &&
+      append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ELECTION_V2, el2, sizeof(el2)) != 0) return -1;
 
   /* 5. Data Path State TLV (0x0C, 13 bytes: 2 B flags + 3 B country + 2 B social map + 6 B AWDL addr;
    *    verified against 26C5035r IO80211AWDLPeer::parseAwdlDataPathTLVAndTakeAction). */
@@ -1030,14 +1033,17 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
                       : (is_country_ch44_primary_only(proto->country_code) ? 0x0003u : 0x0007u);
   put_le16(dp + 5u, social_map); /* bit0=ch6, bit1=ch44, bit2=ch149 */
   memcpy(dp + 7u, proto->self_mac, 6u);
-  if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_DATA_PATH_STATE, dp, sizeof(dp)) != 0) return -1;
+  if (!(proto->omit_mask & NW_AWDL_OMIT_DATA_PATH) &&
+      append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_DATA_PATH_STATE, dp, sizeof(dp)) != 0) return -1;
 
   /* 6. Service Parameters TLV (0x06, Apple 9..41 B value layout per buildServiceParamTlv).
    *    Always emit caller's explicit 0x06 (carrying wifip2pd SUI + service hash bitmap) here
    *    so it appears in every PSF/MIF even if 0x01/0x02 service TLVs span multiple frames. */
   const uint8_t *caller_sp = NULL;
   size_t caller_sp_len = 0u;
-  if (proto->service_tlv_len > 0u &&
+  if (proto->omit_mask & NW_AWDL_OMIT_SERVICE_PARAMS) {
+    /* diagnostic: no 0x06 */
+  } else if (proto->service_tlv_len > 0u &&
       tlvs_find_type(proto->service_tlvs, proto->service_tlv_len, NW_AWDL_TLV_SERVICE_PARAMS,
                      &caller_sp, &caller_sp_len)) {
     if (caller_sp_len <= tlv_cap - tlen) {
@@ -1072,11 +1078,12 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
 
   /* 8. Version TLV (0x15, 2 bytes) */
   uint8_t ver[2] = {NW_AWDL_VERSION_1_0, NW_AWDL_DEVCLASS_MACOS};
-  if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_VERSION, ver, sizeof(ver)) != 0) return -1;
+  if (!(proto->omit_mask & NW_AWDL_OMIT_VERSION) &&
+      append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_VERSION, ver, sizeof(ver)) != 0) return -1;
 
   /* 9. Caller-supplied DNS-SD / Service TLVs (0x01/0x02; 0x06 already emitted in step 6).
    *    Pack TLV-by-TLV up to tlv_cap with a rotating cursor so oversized sets never drop all TLVs. */
-  if (proto->service_tlv_len > 0u) {
+  if (proto->service_tlv_len > 0u && !(proto->omit_mask & NW_AWDL_OMIT_SERVICE_TLVS)) {
     size_t slen = proto->service_tlv_len;
     size_t start = proto->service_tlv_cursor;
     if (start >= slen) start = 0u;

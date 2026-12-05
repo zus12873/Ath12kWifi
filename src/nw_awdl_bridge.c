@@ -102,6 +102,9 @@ struct nw_awdl_runtime {
   uint64_t rxcfg_expire_ms;
   bool mon_vdev_up;
   bool sta_hold;
+  uint8_t rx_tlv_logs;
+  uint64_t rx_tlv_log_ms;
+  uint64_t tx_tlv_log_ms[2];
   uint64_t mon_vdev_check_ms;
   uint64_t last_diag_log_ms;
 
@@ -970,6 +973,29 @@ void nw_awdl_bridge_quiesce_p2p_device(unsigned reason) {
   awdl_notify_bt_coex(0);
 }
 
+/* Diagnostic: "awdl: <tag> st<subtype> len<frame>: tt:len ..." for the TLVs of an AWDL action frame, split over
+ * log lines, to compare our PSF/MIF with Apple's. A '!' marks a TLV running past the frame. */
+static void awdl_log_tlv_list(const char *tag, const uint8_t *frame, size_t flen,
+                              const struct nw_awdl_rx_meta *m) {
+  char b[256];
+  size_t o = 0u;
+  size_t pos = m->tlv_offset, end = (size_t)m->tlv_offset + m->tlv_len;
+  if (end > flen) end = flen;
+  int w = snprintf(b, sizeof(b), "%s st%u len%u:", tag, (unsigned)m->awdl_subtype, (unsigned)flen);
+  if (w > 0) o = (size_t)w;
+  while (pos + 3u <= end && o + 12u < sizeof(b)) {
+    unsigned t = frame[pos], l = (unsigned)frame[pos + 1u] | ((unsigned)frame[pos + 2u] << 8);
+    w = snprintf(b + o, sizeof(b) - o, " %02x:%u", t, l);
+    if (w > 0) o += (size_t)w;
+    if (pos + 3u + l > end) {
+      if (o + 2u < sizeof(b)) { b[o++] = '!'; b[o] = 0; }
+      break;
+    }
+    pos += 3u + l;
+  }
+  for (size_t i = 0; i < o; i += 90u) lx_log(6, "awdl: %.90s", b + i);
+}
+
 void nw_awdl_bridge_step(void) {
   awdl_apply_config_if_needed();
   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
@@ -1000,6 +1026,11 @@ void nw_awdl_bridge_step(void) {
     void (*action_rx_cb)(const struct nw_wifi_awdl_action_meta *, const uint8_t *, size_t) = NULL;
     lx_shared_spin_lock(&g_awdl_lock);
     is_self = (memcmp(meta.sa, rt->proto.self_mac, 6u) == 0);
+    if (!is_self && (rt->rx_tlv_logs < 8u || now_ms - rt->rx_tlv_log_ms >= NW_AWDL_DIAG_INTERVAL_MS)) {
+      if (rt->rx_tlv_logs < 8u) rt->rx_tlv_logs++;
+      rt->rx_tlv_log_ms = now_ms;
+      awdl_log_tlv_list("rx", rt->action_scratch, flen, &meta);
+    }
     (void)nw_awdl_proto_ingest_rx(&rt->proto, &meta, rt->action_scratch, flen, now_ms);
     action_rx_cb = g_awdl_events.action_rx;
     lx_shared_spin_unlock(&g_awdl_lock);
@@ -1121,6 +1152,7 @@ void nw_awdl_bridge_step(void) {
   bool rxcfg_reapply = false;
   int rxcfg_now = rt->rxcfg;
   rt->proto.omit_arpa = (rt->rxcfg & NW_AWDL_RXCFG_NO_ARPA) != 0;
+  rt->proto.omit_mask = (uint16_t)((rt->rxcfg >> NW_AWDL_RXCFG_OMIT_SHIFT) & 0x7fu);
   if (rt->rxcfg != 0 && now_ms >= rt->rxcfg_expire_ms) {
     rt->rxcfg = 0;
     rt->rxcfg_dirty = true;
@@ -1319,6 +1351,16 @@ void nw_awdl_bridge_step(void) {
                                             sizeof(rt->action_scratch), &alen);
           lx_shared_spin_unlock(&g_awdl_lock);
           if (brc == 0 && alen > 0) {
+            if (rt->tx_tlv_log_ms[0] == 0u || now_ms - rt->tx_tlv_log_ms[0] >= NW_AWDL_DIAG_INTERVAL_MS) {
+              struct nw_awdl_rx_meta tm;
+              rt->tx_tlv_log_ms[0] = now_ms;
+              enum nw_mgmt_rx_class tc = nw_awdl_classify_rx_frame(rt->action_scratch, alen, target_freq, 0,
+                                                                   tx_now_us, &tm);
+              if (tc == NW_MGMT_RX_AWDL_PSF || tc == NW_MGMT_RX_AWDL_MIF)
+                awdl_log_tlv_list("tx", rt->action_scratch, alen, &tm);
+              else
+                lx_log(6, "awdl: tx frame class %d len %u", (int)tc, (unsigned)alen);
+            }
             (void)awdl_hw_tx_raw_dot11(rt, target_freq, rt->action_scratch, alen);
           }
         }
@@ -1329,6 +1371,16 @@ void nw_awdl_bridge_step(void) {
                                             sizeof(rt->action_scratch), &alen);
           lx_shared_spin_unlock(&g_awdl_lock);
           if (brc == 0 && alen > 0) {
+            if (rt->tx_tlv_log_ms[1] == 0u || now_ms - rt->tx_tlv_log_ms[1] >= NW_AWDL_DIAG_INTERVAL_MS) {
+              struct nw_awdl_rx_meta tm;
+              rt->tx_tlv_log_ms[1] = now_ms;
+              enum nw_mgmt_rx_class tc = nw_awdl_classify_rx_frame(rt->action_scratch, alen, target_freq, 0,
+                                                                   tx_now_us, &tm);
+              if (tc == NW_MGMT_RX_AWDL_PSF || tc == NW_MGMT_RX_AWDL_MIF)
+                awdl_log_tlv_list("tx", rt->action_scratch, alen, &tm);
+              else
+                lx_log(6, "awdl: tx frame class %d len %u", (int)tc, (unsigned)alen);
+            }
             (void)awdl_hw_tx_raw_dot11(rt, target_freq, rt->action_scratch, alen);
           }
         }

@@ -45,13 +45,15 @@ int nw_awdl_rxcfg_md_data(void);
  * a non-zero variant reverts to 0 after NW_AWDL_RXCFG_HOLD_MS. Returns the variant or -errno. */
 int nw_awdl_diag_rxcfg(int set, int value);
 /* bits [1:0] RXDMA ring variant, bit 2 standalone monitor vdev, bit 3 no 60 s revert, bit 4 MD data in mode 2,
- * bit 5 no ARPA TLV in MIFs */
+ * bit 5 no ARPA TLV in MIFs, bits 6..12 TLV omissions */
 #define NW_AWDL_RXCFG_RING_MASK 3
 #define NW_AWDL_RXCFG_MONVDEV 4
 #define NW_AWDL_RXCFG_STICKY 8
 #define NW_AWDL_RXCFG_MD_DATA 16
 #define NW_AWDL_RXCFG_NO_ARPA 32
-#define NW_AWDL_RXCFG_MAX 63
+/* bits 6..12: NW_AWDL_OMIT_* (chanseq, election, election v2, data path, service params, version, service TLVs) */
+#define NW_AWDL_RXCFG_OMIT_SHIFT 6
+#define NW_AWDL_RXCFG_MAX 8191
 #define NW_AWDL_MON_VDEV_RECHECK_MS 5000u
 #define NW_AWDL_RXCFG_HOLD_MS 60000u
 int nw_awdl_data_rx_hook(const uint8_t *frame, size_t len,

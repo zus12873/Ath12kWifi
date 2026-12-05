@@ -35,6 +35,14 @@ extern "C" {
 #define NW_AWDL_MIF_PERIOD_MS            16u      /* Master Indication Frame cadence */
 #define NW_AWDL_RESYNC_HYSTERESIS_US     1536u    /* Avoid jitter-induced phase flaps */
 #define NW_AWDL_SYNC_MIN_RSSI_DBM        (-65)    /* Sync parent RSSI floor */
+/* Diagnostic TLV omissions (find which TLV a peer's parser rejects). */
+#define NW_AWDL_OMIT_CHANSEQ         0x01u
+#define NW_AWDL_OMIT_ELECTION        0x02u
+#define NW_AWDL_OMIT_ELECTION_V2     0x04u
+#define NW_AWDL_OMIT_DATA_PATH       0x08u
+#define NW_AWDL_OMIT_SERVICE_PARAMS  0x10u
+#define NW_AWDL_OMIT_VERSION         0x20u
+#define NW_AWDL_OMIT_SERVICE_TLVS    0x40u
 #define NW_AWDL_PEER_EXPIRY_MS           5000u    /* Neighbor timeout */
 #define NW_AWDL_ESCALATION_HOLD_MS       2000u    /* Hold 5 GHz data slots after SYN/TLS/QUIC */
 #define NW_AWDL_MAX_PEERS                16u
@@ -181,6 +189,7 @@ struct nw_awdl_proto {
   uint16_t aw_seq;
   uint8_t presence_mode;
   bool omit_arpa;        /* diagnostic: leave the ARPA TLV out of MIFs */
+  uint16_t omit_mask;    /* diagnostic: NW_AWDL_OMIT_* TLVs left out of PSF/MIF */
 
   /* 16-slot channel sequence (IEEE channel numbers; 0 = off/STA home). */
   uint8_t idle_chanseq[NW_AWDL_CHANSEQ_LEN];
