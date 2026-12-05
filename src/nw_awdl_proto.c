@@ -775,12 +775,32 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
       uint8_t active_used = 0u;
       uint8_t idle_used = 0u;
       uint32_t pref_5g = 0u;
+      /* Slot 0 must never go out empty. macOS 27 IO80211AWDLPeer::updateAwdlChanSeq returns -3 when the first
+       * channel of a peer's sequence is 0, and the frame is then dropped as an AWDL AF parse error (reason=1).
+       * A Mac on Wi-Fi puts its infrastructure channel in slot 0 of its low-power sequence (wifip2pd logged
+       * [4 0 149 0 0 0 0 0 6 0 149 0 0 0 0 0] during cd88ad), which the social-only filter below drops, so
+       * slot 0 takes the social channel we actually use instead: the first 5 GHz one, else the first one. */
+      uint8_t slot0_fill = 0u;
+      for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+        uint8_t ch = best_peer->chanseq[i];
+        uint32_t freq = ch ? nw_awdl_chan_to_freq(ch) : 0u;
+        if (freq == 0u || !nw_awdl_is_supported_channel(freq) || !nw_awdl_is_social_channel(freq)) continue;
+        if (freq >= 5180u) {
+          slot0_fill = ch;
+          break;
+        }
+        if (slot0_fill == 0u) slot0_fill = ch;
+      }
       for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
         uint8_t ch = best_peer->chanseq[i];
         uint32_t freq = ch ? nw_awdl_chan_to_freq(ch) : 0u;
         /* Social channels only: a Mac lists its own infrastructure channel in its sequence (e.g. 2.4 GHz ch 4),
          * and following it would take the radio off en0 for no AWDL gain. */
-        if (freq == 0u || !nw_awdl_is_supported_channel(freq) || !nw_awdl_is_social_channel(freq)) continue;
+        if (freq == 0u || !nw_awdl_is_supported_channel(freq) || !nw_awdl_is_social_channel(freq)) {
+          if (i != 0u || slot0_fill == 0u) continue;
+          ch = slot0_fill;
+          freq = nw_awdl_chan_to_freq(ch);
+        }
         if (freq >= 5180u && pref_5g == 0u) pref_5g = freq;
         if (active_used < 12u) {
           adopted_active[i] = ch;
@@ -793,6 +813,9 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
         uint32_t freq = ch ? nw_awdl_chan_to_freq(ch) : 0u;
         if (freq != 0u && nw_awdl_is_supported_channel(freq) && nw_awdl_is_social_channel(freq)) {
           adopted_idle[q] = ch;
+          idle_used++;
+        } else if (q == 0u && slot0_fill != 0u) {
+          adopted_idle[0] = slot0_fill;
           idle_used++;
         }
       }

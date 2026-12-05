@@ -664,6 +664,58 @@ static void test_26c5035r_tlvs_service_params_and_coexistence(void) {
 }
 
 
+/* An adopted master sequence must never leave slot 0 empty. A Mac lists its infrastructure channel in some slots
+ * (here ch 161 in slot 0) and we keep only social channels, so slot 0 used to go out as channel 0. macOS 27
+ * IO80211AWDLPeer::updateAwdlChanSeq returns -3 when the first channel of a peer's sequence is 0, and
+ * actionFrameReport then drops the frame as "AWDL AF parse error ... reason=1": every frame while we followed an
+ * Apple master (cd88ac, cd88ad). Both the 0x12 TLV and the sequence embedded in the sync parameters count. */
+static void test_adopted_chanseq_slot0_never_empty(void) {
+  const uint8_t slave_mac[6] = {0x02, 0x40, 0x00, 0x00, 0x00, 0x01};
+  const uint8_t master_mac[6] = {0x02, 0x40, 0x00, 0x00, 0x00, 0x99};
+  struct nw_awdl_proto slave, master;
+  CHECK(nw_awdl_proto_init(&slave, slave_mac, 1000u) == 0);
+  CHECK(nw_awdl_proto_init(&master, master_mac, 1000u) == 0);
+  nw_awdl_proto_set_country(&slave, "CN");
+  nw_awdl_proto_set_country(&master, "CN");
+  nw_awdl_proto_set_enabled(&slave, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  nw_awdl_proto_set_enabled(&master, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  master.election.self_metric = 510u;
+  master.election.master_metric = 510u;
+  uint16_t seq[16];
+  for (unsigned i = 0u; i < 16u; i++) seq[i] = (i == 8u) ? 2437u : 5745u;
+  CHECK(nw_awdl_proto_set_chanseq_mhz(&master, seq, 16u) == 0);
+  uint8_t frame[NW_AWDL_MAX_FRAME_LEN];
+  size_t flen = 0;
+  CHECK(nw_awdl_proto_build_psf(&master, 1100000ULL, frame, sizeof(frame), &flen) == 0);
+  /* Put the Mac's infrastructure channel (161, opclass 125) in slot 0 of both sequences. */
+  const uint8_t *cv = NULL;
+  uint16_t cvl = 0;
+  CHECK(find_tlv(frame, flen, NW_AWDL_TLV_CHANSEQ, &cv, &cvl) && cvl >= 38u);
+  ((uint8_t *)cv)[6] = 161u;
+  ((uint8_t *)cv)[7] = 125u;
+  CHECK(find_tlv(frame, flen, NW_AWDL_TLV_SYNCPARAMS, &cv, &cvl) && cvl >= 71u);
+  ((uint8_t *)cv)[33u + 6u] = 161u;
+  ((uint8_t *)cv)[33u + 7u] = 125u;
+  struct nw_awdl_rx_meta meta;
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, 5745u, -40, 1100000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, 1100u) == 0);
+  CHECK(!nw_awdl_proto_is_master(&slave));
+  CHECK(slave.peers[0].has_chanseq && slave.peers[0].chanseq[0] == 161u);
+  CHECK(slave.idle_chanseq[0] != 0u && slave.active_chanseq[0] != 0u);
+  CHECK(nw_awdl_proto_slot_freq_mhz(&slave, 0u, 1200u) == NW_AWDL_SOCIAL_CH_149_MHZ);
+  /* What goes on the air: slot 0 of the 0x12 TLV and of the embedded sequence (idle and escalated). */
+  for (int esc = 0; esc < 2; esc++) {
+    if (esc) slave.escalate_until_ms = 999999u;
+    uint8_t out[NW_AWDL_MAX_FRAME_LEN];
+    size_t olen = 0;
+    CHECK(nw_awdl_proto_build_psf(&slave, 1200000ULL, out, sizeof(out), &olen) == 0);
+    CHECK(find_tlv(out, olen, NW_AWDL_TLV_CHANSEQ, &cv, &cvl) && cvl >= 38u);
+    CHECK(cv[6] == 149u && cv[7] != 0u);
+    CHECK(find_tlv(out, olen, NW_AWDL_TLV_SYNCPARAMS, &cv, &cvl) && cvl >= 71u);
+    CHECK(cv[33u + 6u] == 149u && cv[33u + 7u] != 0u);
+  }
+}
+
 /* A slave follows its sync parent's AW clock from the sync parameters (TX down counter + AW sequence number),
  * runs 4-AW (64 TU) sequence slots, and advertises the same timing in its own frames. */
 static void test_aw_clock_follows_parent(void) {
@@ -783,6 +835,7 @@ int main(void) {
   test_mif_and_peer_table_cap();
   test_26c5035r_tlvs_service_params_and_coexistence();
   test_aw_clock_follows_parent();
+  test_adopted_chanseq_slot0_never_empty();
   test_mif_arpa_tlv();
   printf("PASS: awdl_proto_test (%d checks)\n", g_checks);
   return 0;
