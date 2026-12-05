@@ -1032,19 +1032,18 @@ static void awdl_log_tlv_list(const char *tag, const uint8_t *frame, size_t flen
     pos += 3u + l;
   }
   for (size_t i = 0; i < o; i += 90u) lx_log(6, "awdl: %.90s", b + i);
-  /* The value of a received election v2 TLV (0x18) in hex, to check its field layout against Apple's frames. */
+  /* The values of a received frame's election TLVs (0x05, 0x18) in hex, to check their layout against Apple's. */
   if (tag[0] == 'r') {
     pos = m->tlv_offset;
     while (pos + 3u <= end) {
       unsigned t = frame[pos], l = (unsigned)frame[pos + 1u] | ((unsigned)frame[pos + 2u] << 8);
       if (pos + 3u + l > end) break;
-      if (t == 0x18u) {
+      if (t == 0x18u || t == 0x05u) {
         char hx[100];
         unsigned n = l > 48u ? 48u : l;
         for (unsigned k = 0; k < n; k++) snprintf(hx + 2u * k, sizeof(hx) - 2u * k, "%02x", frame[pos + 3u + k]);
         hx[2u * n] = 0;
-        lx_log(6, "awdl: rx 18 %.96s", hx);
-        break;
+        lx_log(6, "awdl: rx %02x %.96s", t, hx);
       }
       pos += 3u + l;
     }
