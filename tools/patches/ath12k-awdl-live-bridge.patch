@@ -13,8 +13,8 @@
  		info->flags |= IEEE80211_TX_STAT_NOACK_TRANSMITTED;
  
 +	if (is_p2p_dev) {
-+		extern void nw_awdl_mgmt_tx_compl_hook(u32 status);
-+		nw_awdl_mgmt_tx_compl_hook(status);
++		extern void nw_awdl_mgmt_tx_compl_hook(u32 status, const u8 *frame, u32 len);
++		nw_awdl_mgmt_tx_compl_hook(status, msdu->data, msdu->len);
 +	}
 +
  	ieee80211_tx_status_irqsafe(ath12k_ar_to_hw(ar), msdu);

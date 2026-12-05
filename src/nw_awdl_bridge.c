@@ -96,6 +96,11 @@ struct nw_awdl_runtime {
   uint32_t tx_submit_ok, tx_submit_err;
   uint32_t tx_compl_ok, tx_compl_err, tx_compl_last_status;
   uint32_t mon_ppdu, mon_mpdu;
+  struct nw_awdl_ua_stats ua;
+  uint32_t ua_last_roc_n, ua_last_roc_sum, ua_last_txl_n, ua_last_txl_sum;
+  /* Submit times (us) of frames awaiting their WMI completion, oldest first; the oldest is dropped when full. */
+  uint64_t txq_us[16];
+  uint8_t txq_head, txq_count;
   /* Monitor-path diagnostics (nw_awdl_mon_dbg): [0..19] and [32..39] counters, [20..31] last values. */
   uint32_t mon_dbg[40];
   /* RXDMA ring selection variant under test (kern.unixnu_awdl_rxcfg); reverts to 0 at expiry. */
@@ -433,13 +438,20 @@ static void awdl_hw_on_roc_ready(void *ctx, uint64_t cookie, uint32_t freq_mhz, 
   struct nw_awdl_runtime *rt = (struct nw_awdl_runtime *)ctx;
   if (!rt || !rt->hw_roc_active || rt->hw_roc_freq_mhz != freq_mhz) return;
   rt->roc_ready++;
+  uint64_t ready_ms = lx_now_ms();
+  if (!rt->hw_roc_ready && rt->hw_roc_start_ms != 0u && ready_ms >= rt->hw_roc_start_ms) {
+    uint32_t lat = (uint32_t)(ready_ms - rt->hw_roc_start_ms);
+    rt->ua.roc_lat_n++;
+    rt->ua.roc_lat_sum_ms += lat;
+    if (lat > rt->ua.roc_lat_max_ms) rt->ua.roc_lat_max_ms = lat;
+  }
   if (freq_mhz == NW_AWDL_SOCIAL_CH_6_MHZ) rt->roc_ch6++;
   else if (freq_mhz == NW_AWDL_SOCIAL_CH_44_MHZ) rt->roc_ch44++;
   else if (freq_mhz == NW_AWDL_SOCIAL_CH_149_MHZ) rt->roc_ch149++;
   rt->hw_roc_ready = true;
   /* Refresh dwell start once firmware actually reaches the foreign channel so
    * channel-switch latency does not eat into NW_AWDL_TX_MIN_REMAIN_MS. */
-  rt->hw_roc_start_ms = lx_now_ms();
+  rt->hw_roc_start_ms = ready_ms;
   if (dwell_ms > 0u) {
     rt->hw_roc_dwell_ms = dwell_ms < NW_AWDL_MIN_ROC_DWELL ? NW_AWDL_MIN_ROC_DWELL : dwell_ms;
   }
@@ -594,8 +606,21 @@ static int awdl_hw_tx_raw_dot11(struct nw_awdl_runtime *rt, uint32_t freq_mhz,
   completed = rt->scan_ev_complete;
   lx_shared_spin_unlock(&g_awdl_lock);
   if (!completed && awdl_hw_roc_has_tx_margin(rt, freq_mhz, lx_now_ms())) {
+    /* Record the submit time first: the completion can be processed before rdev_mgmt_tx returns. */
+    lx_shared_spin_lock(&g_awdl_lock);
+    if (rt->txq_count == 16u) {
+      rt->txq_head = (uint8_t)((rt->txq_head + 1u) % 16u);
+      rt->txq_count--;
+    }
+    rt->txq_us[(rt->txq_head + rt->txq_count) % 16u] = lx_now_ns() / 1000ULL;
+    rt->txq_count++;
+    lx_shared_spin_unlock(&g_awdl_lock);
     rc = rdev_mgmt_tx(rdev, rt->p2p_wdev, &params, &tx_cookie);
-    if (!rc) {
+    if (rc) {
+      lx_shared_spin_lock(&g_awdl_lock);
+      if (rt->txq_count > 0u) rt->txq_count--;
+      lx_shared_spin_unlock(&g_awdl_lock);
+    } else {
       /* Flush ar->wmi_mgmt_tx_work immediately so WMI_MGMT_TX_SEND_CMDID hits
        * firmware while the ROC dwell is fresh instead of waiting for next pump. */
       wiphy_work_flush(&rdev->wiphy, NULL);
@@ -669,7 +694,7 @@ void nw_awdl_scan_event_hook(uint32_t freq_mhz, int is_foreign_chan,
   lx_shared_spin_unlock(&g_awdl_lock);
 }
 
-void nw_awdl_mgmt_tx_compl_hook(uint32_t status) {
+void nw_awdl_mgmt_tx_compl_hook(uint32_t status, const uint8_t *frame, uint32_t len) {
   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
   if (!rt) return;
   lx_shared_spin_lock(&g_awdl_lock);
@@ -680,8 +705,40 @@ void nw_awdl_mgmt_tx_compl_hook(uint32_t status) {
       rt->tx_compl_err++;
       rt->tx_compl_last_status = status;
     }
+    if (frame && len >= NW_IEEE80211_HDR_LEN) {
+      unsigned cls = NW_AWDL_TXC_GROUP;
+      if ((frame[4] & 0x01u) == 0u) {
+        cls = ((frame[0] & 0x0cu) == 0x08u) ? NW_AWDL_TXC_UC_DATA : NW_AWDL_TXC_UC_MGMT;
+      }
+      unsigned b = status == 0u ? NW_AWDL_TXC_OK
+                 : status == 1u ? NW_AWDL_TXC_DISCARD
+                 : status == 3u ? NW_AWDL_TXC_NOACK : NW_AWDL_TXC_OTHER;
+      rt->ua.txc[cls][b]++;
+    }
+    if (rt->txq_count > 0u) {
+      uint64_t now_us = lx_now_ns() / 1000ULL;
+      uint64_t sub_us = rt->txq_us[rt->txq_head];
+      rt->txq_head = (uint8_t)((rt->txq_head + 1u) % 16u);
+      rt->txq_count--;
+      uint32_t lat = now_us >= sub_us ? (uint32_t)(now_us - sub_us) : 0u;
+      rt->ua.txl_n++;
+      rt->ua.txl_sum_us += lat;
+      if (lat > rt->ua.txl_max_us) rt->ua.txl_max_us = lat;
+    }
   }
   lx_shared_spin_unlock(&g_awdl_lock);
+}
+
+int nw_awdl_bridge_ua_stats_get(struct nw_awdl_ua_stats *out) {
+  if (!out) return -EINVAL;
+  int rc = -ENODEV;
+  lx_shared_spin_lock(&g_awdl_lock);
+  if (g_awdl_rt) {
+    *out = g_awdl_rt->ua;
+    rc = 0;
+  }
+  lx_shared_spin_unlock(&g_awdl_lock);
+  return rc;
 }
 
 void nw_awdl_mon_stat_hook(uint32_t ppdu, uint32_t mpdu) {
@@ -769,6 +826,11 @@ int nw_awdl_data_rx_hook(const uint8_t *frame, size_t len,
   if (!rt || !rt->proto.enabled) {
     lx_shared_spin_unlock(&g_awdl_lock);
     return 0;
+  }
+  if (memcmp(frame + 10u, rt->proto.self_mac, 6u) != 0) {
+    if ((frame[4] & 0x01u) != 0u) rt->ua.rxd_group++;
+    else if (memcmp(frame + 4u, rt->proto.self_mac, 6u) == 0) rt->ua.rxd_self++;
+    else rt->ua.rxd_other++;
   }
   /* Ignore self-echoed frames (SA == self_mac) and third-party unicast frames
    * (DA must be multicast/broadcast or our own awdl0 LAA MAC). */
@@ -1147,6 +1209,11 @@ void nw_awdl_bridge_step(void) {
   uint32_t d_tx_cok = 0u, d_tx_cerr = 0u;
   uint32_t d_sp_aw = 0u, d_sp_td = 0u, d_sp_nc = 0u, d_sp_c4 = 0u, d_sp_c1 = 0u, d_sp_our = 0u;
   uint32_t d_rs = 0u, d_rs_sup = 0u, d_pexp = 0u;
+  struct nw_awdl_ua_stats d_ua;
+  uint32_t d_roc_avg = 0u, d_txl_avg = 0u;
+  uint32_t d_al[5] = {0}, d_al_n = 0u, d_slq[4] = {0}, d_rs_max = 0u, d_rs_o8 = 0u;
+  int32_t d_rs_last = 0;
+  memset(&d_ua, 0, sizeof(d_ua));
   void (*state_cb)(const struct nw_wifi_awdl_status *) = NULL;
   struct nw_wifi_awdl_status snap;
   lx_shared_spin_lock(&g_awdl_lock);
@@ -1245,6 +1312,24 @@ void nw_awdl_bridge_step(void) {
     d_rs = rt->proto.stats.resync_count;
     d_rs_sup = rt->proto.stats.resync_suppressed;
     d_pexp = rt->proto.stats.peers_expired;
+    d_ua = rt->ua;
+    uint32_t dn = rt->ua.roc_lat_n - rt->ua_last_roc_n;
+    if (dn > 0u) d_roc_avg = (rt->ua.roc_lat_sum_ms - rt->ua_last_roc_sum) / dn;
+    rt->ua_last_roc_n = rt->ua.roc_lat_n;
+    rt->ua_last_roc_sum = rt->ua.roc_lat_sum_ms;
+    rt->ua.roc_lat_max_ms = 0u;
+    uint32_t tn = rt->ua.txl_n - rt->ua_last_txl_n;
+    if (tn > 0u) d_txl_avg = (rt->ua.txl_sum_us - rt->ua_last_txl_sum) / tn;
+    rt->ua_last_txl_n = rt->ua.txl_n;
+    rt->ua_last_txl_sum = rt->ua.txl_sum_us;
+    rt->ua.txl_max_us = 0u;
+    memcpy(d_al, rt->proto.stats.rx_align, sizeof(d_al));
+    d_al_n = rt->proto.stats.rx_align_n;
+    memcpy(d_slq, rt->proto.stats.rx_slotq, sizeof(d_slq));
+    d_rs_last = rt->proto.stats.resync_last_diff_us;
+    d_rs_max = rt->proto.stats.resync_max_abs_us;
+    d_rs_o8 = rt->proto.stats.resync_over_8ms;
+    rt->proto.stats.resync_max_abs_us = 0u;
   }
   lx_shared_spin_unlock(&g_awdl_lock);
 
@@ -1272,6 +1357,19 @@ void nw_awdl_bridge_step(void) {
     lx_log(6, "awdl: md4 ri=%u/%u raw=%u dec=%u fc=%04x", m[32], m[33], m[34], m[35], m[28]);
     lx_log(6, "awdl: sp aw=%u td=%u nc=%u c4=%u c1=%u our=%u rs=%u/%u ex=%u",
            d_sp_aw, d_sp_td, d_sp_nc, d_sp_c4, d_sp_c1, d_sp_our, d_rs, d_rs_sup, d_pexp);
+    /* rxd self/group/other, txd unicast/group/unicast-with-peer-on-channel, completions ok/discard/noack/other
+     * for unicast data (ud), unicast action (um) and group frames (g); in this window: ROC ready latency max/avg
+     * (ms) and submit-to-completion latency max/avg (us). */
+    lx_log(6, "awdl: ua rxd=%u/%u/%u txd=%u/%u/%u ud=%u/%u/%u/%u um=%u/%u/%u/%u g=%u/%u/%u/%u roc=%u/%u tl=%u/%u",
+           d_ua.rxd_self, d_ua.rxd_group, d_ua.rxd_other, d_ua.txd_uc, d_ua.txd_group, d_ua.txd_uc_peer_on,
+           d_ua.txc[0][0], d_ua.txc[0][1], d_ua.txc[0][2], d_ua.txc[0][3],
+           d_ua.txc[1][0], d_ua.txc[1][1], d_ua.txc[1][2], d_ua.txc[1][3],
+           d_ua.txc[2][0], d_ua.txc[2][1], d_ua.txc[2][2], d_ua.txc[2][3],
+           d_ua.roc_lat_max_ms, d_roc_avg, d_ua.txl_max_us, d_txl_avg);
+    /* RX slot alignment: frames counted, matches at our slot -2..+2, AW-in-slot quarters; parent drift last/max/>8ms. */
+    lx_log(6, "awdl: al n=%u k=%u/%u/%u/%u/%u q=%u/%u/%u/%u dr=%d/%u/%u",
+           d_al_n, d_al[0], d_al[1], d_al[2], d_al[3], d_al[4], d_slq[0], d_slq[1], d_slq[2], d_slq[3],
+           (int)d_rs_last, d_rs_max, d_rs_o8);
   }
   if (rxcfg_reapply) {
     rt->rx_filter_mode = -1;
@@ -1516,6 +1614,7 @@ void nw_awdl_bridge_step(void) {
           if (!awdl_hw_roc_has_tx_margin(rt, target_freq, lx_now_ms())) break;
           size_t elen = 0, dlen = 0;
           int erc = -ENOENT;
+          bool d_uc = false, d_on = false;
           lx_shared_spin_lock(&g_awdl_lock);
           if (rt->tx_count > 0) {
             struct nw_awdl_eth_slot *slot = &rt->tx_slots[rt->tx_head];
@@ -1524,12 +1623,22 @@ void nw_awdl_bridge_step(void) {
                                      rt->dot11_scratch, sizeof(rt->dot11_scratch), &dlen);
             rt->tx_head = (rt->tx_head + 1u) % NW_AWDL_TX_RING_SLOTS;
             rt->tx_count--;
+            if (erc == 0 && dlen >= NW_IEEE80211_HDR_LEN) {
+              d_uc = (rt->dot11_scratch[4] & 0x01u) == 0u;
+              d_on = d_uc && nw_awdl_proto_peer_chan_at(&rt->proto, rt->dot11_scratch + 4u, tx_now_us) ==
+                                 nw_awdl_freq_to_chan(target_freq);
+            }
           }
           lx_shared_spin_unlock(&g_awdl_lock);
           if (erc == -ENOENT) break;
           if (erc == 0 && dlen > 0 &&
               awdl_hw_tx_raw_dot11(rt, target_freq, rt->dot11_scratch, dlen) == 0) {
             transmitted_any = true;
+            lx_shared_spin_lock(&g_awdl_lock);
+            if (d_uc) rt->ua.txd_uc++;
+            else rt->ua.txd_group++;
+            if (d_on) rt->ua.txd_uc_peer_on++;
+            lx_shared_spin_unlock(&g_awdl_lock);
           }
         }
       }

@@ -868,6 +868,10 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   nw_mainline_run();
   nw_wifi_awdl_status_get(&st);
   assert(st.tx_data == 1u);
+  /* The drained frame is IPv6 multicast: counted as a group data submit, not unicast. */
+  struct nw_awdl_ua_stats ua;
+  assert(nw_awdl_bridge_ua_stats_get(&ua) == 0);
+  assert(ua.txd_group == 1u && ua.txd_uc == 0u && ua.txd_uc_peer_on == 0u);
 
   /* Test 8-slot bounded action TX queue cap while ROC is IDLE/held */
   if (hw_roc_running) simulate_hw_roc_expire();
@@ -904,9 +908,61 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end + 1u && p2p_roc.state == NW_ROC_ON_CHANNEL);
   assert(hw_roc_last_duration >= 56u);
-  /* Verify WMI mgmt TX completion hook accepts ok & error statuses cleanly. */
-  nw_awdl_mgmt_tx_compl_hook(0u);
-  nw_awdl_mgmt_tx_compl_hook(3u);
+  /* WMI mgmt TX completions are counted by frame class (unicast data, unicast management, group addressed) and
+   * status (0 sent/acked, 1 discarded, 3 no ACK, anything else); a completion without a frame only feeds the totals. */
+  {
+    struct nw_awdl_ua_stats u0, u1;
+    assert(nw_awdl_bridge_ua_stats_get(&u0) == 0);
+    u8 uc_data[40], uc_act[40], grp_act[40];
+    memset(uc_data, 0, sizeof(uc_data));
+    memset(uc_act, 0, sizeof(uc_act));
+    memset(grp_act, 0, sizeof(grp_act));
+    uc_data[0] = 0x08; uc_data[4] = 0x72; uc_data[9] = 0x65;
+    uc_act[0] = 0xd0; uc_act[4] = 0x72; uc_act[9] = 0x65;
+    grp_act[0] = 0xd0; memset(grp_act + 4, 0xff, 6);
+    nw_awdl_mgmt_tx_compl_hook(0u, uc_data, sizeof(uc_data));
+    nw_awdl_mgmt_tx_compl_hook(3u, uc_data, sizeof(uc_data));
+    nw_awdl_mgmt_tx_compl_hook(3u, uc_data, sizeof(uc_data));
+    nw_awdl_mgmt_tx_compl_hook(1u, uc_act, sizeof(uc_act));
+    nw_awdl_mgmt_tx_compl_hook(0u, grp_act, sizeof(grp_act));
+    nw_awdl_mgmt_tx_compl_hook(7u, grp_act, sizeof(grp_act));
+    nw_awdl_mgmt_tx_compl_hook(0u, NULL, 0u);
+    assert(nw_awdl_bridge_ua_stats_get(&u1) == 0);
+    assert(u1.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_OK] == u0.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_OK] + 1u);
+    assert(u1.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_NOACK] == u0.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_NOACK] + 2u);
+    assert(u1.txc[NW_AWDL_TXC_UC_MGMT][NW_AWDL_TXC_DISCARD] ==
+           u0.txc[NW_AWDL_TXC_UC_MGMT][NW_AWDL_TXC_DISCARD] + 1u);
+    assert(u1.txc[NW_AWDL_TXC_GROUP][NW_AWDL_TXC_OK] == u0.txc[NW_AWDL_TXC_GROUP][NW_AWDL_TXC_OK] + 1u);
+    assert(u1.txc[NW_AWDL_TXC_GROUP][NW_AWDL_TXC_OTHER] == u0.txc[NW_AWDL_TXC_GROUP][NW_AWDL_TXC_OTHER] + 1u);
+    assert(u1.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_DISCARD] == u0.txc[NW_AWDL_TXC_UC_DATA][NW_AWDL_TXC_DISCARD]);
+    /* ROC request-to-ready latency was measured for the ROCs above. */
+    assert(u1.roc_lat_n > 0u && u1.roc_lat_sum_ms >= u1.roc_lat_max_ms);
+    /* Frames submitted earlier are matched to these completions in order (submit-to-completion latency). */
+    assert(u1.txl_n > u0.txl_n);
+
+    /* Monitor data frames are counted by destination: our awdl0 MAC, group addressed, or another station. */
+    struct nw_wifi_awdl_status sst;
+    nw_wifi_awdl_status_get(&sst);
+    u8 df[24 + 8 + 40];
+    memset(df, 0, sizeof(df));
+    df[0] = 0x08;
+    const u8 peer_sa[6] = {0x72, 0x5f, 0x11, 0x00, 0x00, 0x01};
+    memcpy(df + 10, peer_sa, 6);
+    memcpy(df + 16, nw_awdl_default_bssid, 6);
+    df[24] = 0xaa; df[25] = 0xaa; df[26] = 0x03; df[30] = 0x86; df[31] = 0xdd;
+    memcpy(df + 4, sst.self_mac, 6);
+    assert(nw_awdl_data_rx_hook(df, sizeof(df), 5745u, -40) == 1);
+    memset(df + 4, 0, 6); df[4] = 0x33; df[5] = 0x33; df[9] = 0x01;
+    assert(nw_awdl_data_rx_hook(df, sizeof(df), 5745u, -40) == 1);
+    memset(df + 4, 0, 6); df[4] = 0x02; df[9] = 0x44;
+    assert(nw_awdl_data_rx_hook(df, sizeof(df), 5745u, -40) == 1);
+    struct nw_awdl_ua_stats u2;
+    assert(nw_awdl_bridge_ua_stats_get(&u2) == 0);
+    assert(u2.rxd_self == u1.rxd_self + 1u);
+    assert(u2.rxd_group == u1.rxd_group + 1u);
+    assert(u2.rxd_other == u1.rxd_other + 1u);
+    nw_mainline_run(); /* drain the two delivered frames */
+  }
   simulate_hw_roc_expire();
   nw_mainline_run();
   starts_after_end = hw_roc_starts;

@@ -137,7 +137,7 @@ hw_src = (root / "out/ath12k-src/wifi7/hw.c").read_text()
 if "!rcu_access_pointer(ahvif->link[link_id])" not in hw_src:
     raise SystemExit("FAIL: wifi7/hw.c missing defensive P2P_DEVICE link_id fallback")
 wmi_src = (root / "out/ath12k-src/wmi.c").read_text()
-if "nw_awdl_mgmt_tx_compl_hook(status);" not in wmi_src:
+if "nw_awdl_mgmt_tx_compl_hook(status, msdu->data, msdu->len);" not in wmi_src:
     raise SystemExit("FAIL: wmi.c missing nw_awdl_mgmt_tx_compl_hook in wmi_process_mgmt_tx_comp")
 dp_rx_src = (root / "out/ath12k-src/dp_rx.c").read_text()
 if "nw_awdl_is_action_frame(" not in dp_rx_src:

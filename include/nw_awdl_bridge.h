@@ -36,7 +36,9 @@ int nw_awdl_is_data_frame(const uint8_t *frame, size_t len);
  * Both return immediately with zero locking when AWDL is disabled. */
 void nw_awdl_scan_event_hook(uint32_t freq_mhz, int is_foreign_chan,
                              int is_completed, int is_error);
-void nw_awdl_mgmt_tx_compl_hook(uint32_t status);
+/* WMI mgmt TX completion of a P2P_DEVICE frame: status as reported by firmware, frame = the 802.11 frame sent
+ * (may be NULL, then only the totals are counted). */
+void nw_awdl_mgmt_tx_compl_hook(uint32_t status, const uint8_t *frame, uint32_t len);
 void nw_awdl_mon_stat_hook(uint32_t ppdu, uint32_t mpdu);
 void nw_awdl_mon_dbg(uint32_t idx, uint32_t val);
 int nw_awdl_rxcfg_variant(void);
@@ -69,6 +71,23 @@ int nw_awdl_diag_rxcfg(int set, int value);
 #define NW_AWDL_RXCFG_HOLD_MS 60000u
 int nw_awdl_data_rx_hook(const uint8_t *frame, size_t len,
                          uint32_t freq_mhz, int8_t rssi_dbm);
+
+/* Unicast-path diagnostics (the "ua" diag line). Completion classes: unicast data, unicast management (action),
+ * group addressed. Completion status buckets: firmware status 0 (sent; acked when unicast), 1 (discarded),
+ * 3 (no ACK after retries), anything else. */
+enum { NW_AWDL_TXC_UC_DATA = 0, NW_AWDL_TXC_UC_MGMT = 1, NW_AWDL_TXC_GROUP = 2, NW_AWDL_TXC_CLASSES = 3 };
+enum { NW_AWDL_TXC_OK = 0, NW_AWDL_TXC_DISCARD = 1, NW_AWDL_TXC_NOACK = 2, NW_AWDL_TXC_OTHER = 3, NW_AWDL_TXC_BUCKETS = 4 };
+struct nw_awdl_ua_stats {
+  uint32_t rxd_self, rxd_group, rxd_other;  /* AWDL data frames seen on RX, by destination (self-echo excluded) */
+  uint32_t txd_uc, txd_group;               /* AWDL data frames submitted */
+  uint32_t txd_uc_peer_on;                  /* unicast submits whose destination's own sequence is on the TX channel */
+  uint32_t txc[NW_AWDL_TXC_CLASSES][NW_AWDL_TXC_BUCKETS];
+  uint32_t roc_lat_n, roc_lat_sum_ms;       /* ROC request to firmware-ready, cumulative */
+  uint32_t roc_lat_max_ms;                  /* largest since the last diag line */
+  uint32_t txl_n, txl_sum_us;               /* submit to WMI completion, matched in order, cumulative (wraps) */
+  uint32_t txl_max_us;                      /* largest since the last diag line */
+};
+int nw_awdl_bridge_ua_stats_get(struct nw_awdl_ua_stats *out);
 
 #ifdef __cplusplus
 }
