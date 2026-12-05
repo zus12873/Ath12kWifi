@@ -143,6 +143,10 @@ if ("case WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID:" not in wmi_src or
         "ath12k_offchan_data_tx_compl_event(ab, skb);" not in wmi_src or
         "[WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT] = {" not in wmi_src):
     raise SystemExit("FAIL: wmi.c does not complete WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID through wmi_process_mgmt_tx_comp")
+if ("offchan_data ? WMI_OFFCHAN_DATA_TX_SEND_CMDID :" not in wmi_src or
+        "offchan_data ? WMI_TAG_OFFCHAN_DATA_TX_SEND_CMD :" not in wmi_src or
+        "ieee80211_is_data(hdr->frame_control) &&\n\t    !is_multicast_ether_addr(hdr->addr1)" not in wmi_src):
+    raise SystemExit("FAIL: wmi.c does not send P2P-device unicast data with WMI_OFFCHAN_DATA_TX_SEND_CMDID")
 dp_rx_src = (root / "out/ath12k-src/dp_rx.c").read_text()
 if "nw_awdl_is_action_frame(" not in dp_rx_src:
     raise SystemExit("FAIL: dp_rx.c missing nw_awdl_is_action_frame Action RXDMA capture")
