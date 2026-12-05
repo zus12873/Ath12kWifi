@@ -746,8 +746,9 @@ int nw_awdl_diag_rxcfg(int set, int value) {
       rt->rxcfg_dirty = true;
     }
     cur = rt->rxcfg;
-  } else if (g_awdl_rxcfg_keep || set) {
-    /* no runtime (awdl0 asleep): an AWDL-only value waits for the next one; anything else just clears it */
+  } else {
+    /* no runtime (awdl0 asleep): report the kept value, so kern.unixnu_awdl_rxcfg can still be written (its handler
+     * reads first); an AWDL-only value waits for the next runtime, anything else just clears it */
     cur = g_awdl_rxcfg_keep;
   }
   lx_shared_spin_unlock(&g_awdl_lock);
