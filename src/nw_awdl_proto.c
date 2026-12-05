@@ -631,9 +631,9 @@ static void parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size
         break;
       }
       case NW_AWDL_TLV_ELECTION_V2: {
-        /* Election v2 (36 or 40 bytes on macOS 27.3): master_addr(6), sync_addr(6),
-         * master_counter(4), dist_to_master(4), master_metric(4), self_metric(4),
-         * self_counter(4), reserved(4), [extra(4)]. */
+        /* Election v2 (40 bytes): master_addr(6), sync_addr(6), master_counter(4),
+         * dist_to_master(4), master_metric(4), self_metric(4), unknown(4), reserved(4),
+         * self_counter(4) (Wireshark's AWDL layout). */
         if (l >= 32u) {
           memcpy(peer->election.master_addr, v + 0u, 6u);
           memcpy(peer->election.sync_addr, v + 6u, 6u);
@@ -641,7 +641,7 @@ static void parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size
           peer->election.dist_to_master = (uint16_t)get_le32(v + 16u);
           peer->election.master_metric = get_le32(v + 20u);
           peer->election.self_metric = get_le32(v + 24u);
-          peer->election.self_counter = get_le32(v + 28u);
+          peer->election.self_counter = l >= 40u ? get_le32(v + 36u) : get_le32(v + 28u);
           peer->has_election = true;
           got_v2_election = true;
         }
@@ -1006,7 +1006,9 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   if (!(proto->omit_mask & NW_AWDL_OMIT_ELECTION) &&
       append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ELECTION, el1, sizeof(el1)) != 0) return -1;
 
-  /* 4. Election Parameters v2 TLV (0x18, 40 bytes; matches buildAWDLElectionParamsVer2) */
+  /* 4. Election Parameters v2 TLV (0x18, 40 bytes): master, sync parent, master counter, distance, master metric,
+   *    self metric, unknown (0), reserved (0), self counter. The self counter used to sit at +28 with +36 left 0, and
+   *    macOS logged "AWDL AF parse error ... reason=1" for runs of frames carrying it (none while it was left out). */
   uint8_t el2[40];
   memset(el2, 0, sizeof(el2));
   memcpy(el2 + 0u, proto->election.master_addr, 6u);
@@ -1015,7 +1017,7 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   put_le32(el2 + 16u, (uint32_t)proto->election.dist_to_master);
   put_le32(el2 + 20u, proto->election.master_metric);
   put_le32(el2 + 24u, proto->election.self_metric);
-  put_le32(el2 + 28u, proto->election.self_counter);
+  put_le32(el2 + 36u, proto->election.self_counter);
   if (!(proto->omit_mask & NW_AWDL_OMIT_ELECTION_V2) &&
       append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ELECTION_V2, el2, sizeof(el2)) != 0) return -1;
 
