@@ -24,13 +24,18 @@ extern "C" {
 
 /* ---- Protocol Constants ---- */
 #define NW_AWDL_CHANSEQ_LEN              16u
-#define NW_AWDL_AW_PERIOD_TU             16u      /* 16 TU = 16.384 ms per slot */
+#define NW_AWDL_AW_PERIOD_TU             16u      /* 16 TU = 16.384 ms per availability window (AW) */
+#define NW_AWDL_AW_US                    16384u   /* one AW in microseconds */
+/* Each of the 16 channel-sequence slots spans (step count + 1) = 4 AWs = 64 TU, so the sequence repeats
+ * every 1024 TU. macOS shows the same: its RRM availability bitmaps give every sequence slot 4 units. */
+#define NW_AWDL_SLOT_AWS                 4u
+#define NW_AWDL_SLOT_US                  (NW_AWDL_AW_US * NW_AWDL_SLOT_AWS)
 #define NW_AWDL_SLOT_MS                  16u
 #define NW_AWDL_PSF_PERIOD_MS            110u     /* Periodic Sync Frame cadence */
 #define NW_AWDL_MIF_PERIOD_MS            16u      /* Master Indication Frame cadence */
 #define NW_AWDL_RESYNC_HYSTERESIS_US     1536u    /* Avoid jitter-induced phase flaps */
 #define NW_AWDL_SYNC_MIN_RSSI_DBM        (-65)    /* Sync parent RSSI floor */
-#define NW_AWDL_PEER_EXPIRY_MS           3000u    /* Neighbor timeout */
+#define NW_AWDL_PEER_EXPIRY_MS           5000u    /* Neighbor timeout */
 #define NW_AWDL_ESCALATION_HOLD_MS       2000u    /* Hold 5 GHz data slots after SYN/TLS/QUIC */
 #define NW_AWDL_MAX_PEERS                16u
 #define NW_AWDL_DEFAULT_METRIC           60u      /* macOS standard non-AC metric */
@@ -123,6 +128,9 @@ struct nw_awdl_peer {
   uint32_t last_phy_tx_us;
   uint32_t last_target_tx_us;
   uint16_t aw_seq;
+  uint16_t tx_down_tu;   /* sync params: TU from target TX time to the next AW */
+  uint8_t last_next_ch;
+  bool has_sync;
   uint16_t service_sui;
   uint32_t service_bitmap;
   uint16_t social_channel_map;
@@ -150,6 +158,14 @@ struct nw_awdl_proto_stats {
   uint32_t tx_data;
   uint32_t rx_data;
   uint32_t rx_data_dropped;
+  /* Last peer sync params seen: AW sequence, TX down counter, next-AW channel, and the peer's own
+   * sequence channel for AW (seq + 1) read with 4-AW slots (c4) and with 1-AW slots (c1). */
+  uint16_t last_rx_aw_seq;
+  uint16_t last_rx_tx_down;
+  uint8_t last_rx_next_ch;
+  uint8_t last_rx_c4;
+  uint8_t last_rx_c1;
+  uint8_t last_rx_our_ch;
 };
 
 struct nw_awdl_proto {
@@ -174,7 +190,8 @@ struct nw_awdl_proto {
   uint32_t preferred_5g_freq_mhz;
   uint32_t configured_5g_freq_mhz;
   uint32_t current_slot_freq_mhz;
-  uint64_t aw_epoch_us;
+  uint64_t aw_epoch_us;  /* host time at which AW number aw_base started */
+  uint16_t aw_base;
   uint64_t last_psf_ms;
   uint64_t last_mif_ms;
   uint64_t escalate_until_ms;
@@ -207,6 +224,8 @@ int nw_awdl_election_compare(const struct nw_awdl_election_state *a, const struc
 bool nw_awdl_proto_is_master(const struct nw_awdl_proto *proto);
 bool nw_awdl_proto_is_escalated(const struct nw_awdl_proto *proto, uint64_t now_ms);
 uint32_t nw_awdl_proto_slot_freq_mhz(const struct nw_awdl_proto *proto, uint8_t slot, uint64_t now_ms);
+uint64_t nw_awdl_proto_aw_index(const struct nw_awdl_proto *proto, uint64_t now_us);
+uint8_t nw_awdl_proto_slot_at(const struct nw_awdl_proto *proto, uint64_t now_us);
 uint32_t nw_awdl_proto_current_freq_mhz(const struct nw_awdl_proto *proto, uint64_t now_ms);
 uint32_t nw_awdl_proto_consecutive_slot_dwell_ms(const struct nw_awdl_proto *proto, uint64_t now_ms);
 bool nw_awdl_proto_ch6_active(const struct nw_awdl_proto *proto, uint64_t now_ms);

@@ -98,8 +98,8 @@ static void test_election_tie_breakers_and_rssi_gate(void) {
   CHECK(nw_awdl_proto_ingest_rx(&self_p, &meta, frame, flen, 1105u) == 0);
   CHECK(self_p.stats.resync_count == resync_before + 1u);
 
-  /* Expire both peers after > 3000 ms -> self reverts cleanly to master. */
-  uint32_t expired = nw_awdl_proto_expire_peers(&self_p, 5000u);
+  /* Expire both peers after > 5000 ms -> self reverts cleanly to master. */
+  uint32_t expired = nw_awdl_proto_expire_peers(&self_p, 7000u);
   CHECK(expired == 2u);
   CHECK(self_p.peer_count == 0u);
   CHECK(nw_awdl_proto_is_master(&self_p));
@@ -182,8 +182,9 @@ static void test_schedule_escalation_and_ch6_coex(void) {
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 3u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 8u, 100u) == NW_AWDL_SOCIAL_CH_6_MHZ);
   CHECK(nw_awdl_proto_slot_freq_mhz(&p, 9u, 100u) == NW_AWDL_SOCIAL_CH_149_MHZ);
-  /* Slot 1..3 are 3 consecutive ch 149 slots -> 48 ms dwell (bounded in [20, 64] ms). */
-  CHECK(nw_awdl_proto_consecutive_slot_dwell_ms(&p, 17u) == 48u);
+  /* 17 ms in is AW 1 of slot 0 (4 AWs = 64 TU per slot); slots 0..3 are all ch 149, so the dwell is the rest
+   * of slot 0 (3 AWs - 616 us = 48 ms) plus 3 whole slots (3 x 65 ms) = 243 ms (bounded in [20, 256] ms). */
+  CHECK(nw_awdl_proto_consecutive_slot_dwell_ms(&p, 17u) == 243u);
 
   /* After 2000 ms hold expires, reverts cleanly to CN idle schedule. */
   CHECK(!nw_awdl_proto_is_escalated(&p, 2101u));
@@ -643,8 +644,82 @@ static void test_26c5035r_tlvs_service_params_and_coexistence(void) {
   CHECK(nw_awdl_proto_note_tx_eth(&slave, in_syn, sizeof(in_syn), 1200u));
   CHECK(slave.peers[0].escalate_until_ms > 1200u);
   /* After peer expires, slave restores its configured US schedule cleanly. */
-  CHECK(nw_awdl_proto_expire_peers(&slave, 5000u) == 1u);
+  CHECK(nw_awdl_proto_expire_peers(&slave, 7000u) == 1u);
   CHECK(nw_awdl_proto_is_master(&slave) && slave.idle_chanseq[4] == 44u);
+}
+
+
+/* A slave follows its sync parent's AW clock from the sync parameters (TX down counter + AW sequence number),
+ * runs 4-AW (64 TU) sequence slots, and advertises the same timing in its own frames. */
+static void test_aw_clock_follows_parent(void) {
+  const uint8_t master_mac[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x99};
+  const uint8_t slave_mac[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x01};
+  struct nw_awdl_proto master, slave;
+  CHECK(nw_awdl_proto_init(&master, master_mac, 0u) == 0);
+  CHECK(nw_awdl_proto_init(&slave, slave_mac, 0u) == 0);
+  nw_awdl_proto_set_enabled(&master, true, NW_AWDL_OPER_MODE_AUTO, 0u);
+  nw_awdl_proto_set_enabled(&slave, true, NW_AWDL_OPER_MODE_AUTO, 333u);
+  master.election.self_metric = 500u;
+  master.election.master_metric = 500u;
+  /* The master's AW clock started long ago: AW 1000 began at host time 2 000 000 us. */
+  master.aw_epoch_us = 2000000ULL;
+  master.aw_base = 1000u;
+
+  /* Slot math: AW n is in slot (n / 4) % 16. */
+  CHECK(nw_awdl_proto_aw_index(&master, 2000000ULL) == 1000u);
+  CHECK(nw_awdl_proto_slot_at(&master, 2000000ULL) == (uint8_t)((1000u / 4u) % 16u));
+  CHECK(nw_awdl_proto_slot_at(&master, 2000000ULL + 4u * 16384u) == (uint8_t)((1001u + 0u) % 16u + 0u) ||
+        nw_awdl_proto_slot_at(&master, 2000000ULL + 4u * 16384u) == (uint8_t)(((1000u + 4u) / 4u) % 16u));
+
+  /* Master sends a PSF 5000 us into AW 1003; the slave hears it 700 us later (host clock). */
+  uint64_t tx_us = 2000000ULL + 3u * 16384u + 5000u;
+  uint8_t frame[NW_AWDL_MAX_FRAME_LEN];
+  size_t flen = 0;
+  CHECK(nw_awdl_proto_build_psf(&master, tx_us, frame, sizeof(frame), &flen) == 0);
+  CHECK(master.aw_seq == 1003u);
+  struct nw_awdl_rx_meta meta;
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, tx_us + 700u, &meta) ==
+        NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (tx_us + 700u) / 1000u) == 0);
+  CHECK(!nw_awdl_proto_is_master(&slave));
+  CHECK(slave.peers[0].has_sync);
+  CHECK(slave.peers[0].aw_seq == 1003u);
+  /* TX down counter = ceil((16384 - 5000) / 1024) = 12 TU; the stats keep what was seen. */
+  CHECK(slave.peers[0].tx_down_tu == 12u);
+  CHECK(slave.stats.last_rx_aw_seq == 1003u && slave.stats.last_rx_tx_down == 12u);
+
+  /* The slave's AW clock now matches the master's to within the TU rounding of the down counter + RX delay. */
+  for (uint64_t t = tx_us + 20000u; t < tx_us + 3000000u; t += 37000u) {
+    uint64_t m = nw_awdl_proto_aw_index(&master, t);
+    uint64_t s = nw_awdl_proto_aw_index(&slave, t);
+    CHECK(s == m || s + 1u == m || s == m + 1u);
+  }
+  /* Away from AW boundaries the AW numbers (and so the slots) are identical. */
+  uint64_t mid = 2000000ULL + 40u * 16384u + 8192u;
+  CHECK(nw_awdl_proto_aw_index(&slave, mid) == nw_awdl_proto_aw_index(&master, mid));
+  CHECK(nw_awdl_proto_slot_at(&slave, mid) == nw_awdl_proto_slot_at(&master, mid));
+
+  /* The slave advertises that timing: its PSF in the middle of AW 1040 says aw_seq 1040. */
+  CHECK(nw_awdl_proto_build_psf(&slave, mid, frame, sizeof(frame), &flen) == 0);
+  CHECK(slave.aw_seq == 1040u);
+  struct nw_awdl_proto observer;
+  const uint8_t obs_mac[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x02};
+  CHECK(nw_awdl_proto_init(&observer, obs_mac, 0u) == 0);
+  nw_awdl_proto_set_enabled(&observer, true, NW_AWDL_OPER_MODE_AUTO, 0u);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, mid, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&observer, &meta, frame, flen, mid / 1000u) == 0);
+  CHECK(observer.peers[0].aw_seq == 1040u);
+  /* 8 TU if perfectly in phase; the slave runs ~1.6 ms late (down-counter TU rounding + 700 us RX delay). */
+  CHECK(observer.peers[0].tx_down_tu >= 8u && observer.peers[0].tx_down_tu <= 10u);
+
+  /* Small drift is ignored; a later frame with the same clock does not resync. */
+  uint32_t resyncs = slave.stats.resync_count;
+  uint64_t tx2 = 2000000ULL + 60u * 16384u + 3000u;
+  CHECK(nw_awdl_proto_build_psf(&master, tx2, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, tx2 + 400u, &meta) ==
+        NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (tx2 + 400u) / 1000u) == 0);
+  CHECK(slave.stats.resync_count == resyncs);
 }
 
 int main(void) {
@@ -654,6 +729,7 @@ int main(void) {
   test_data_encap_and_rfc1042_decap();
   test_mif_and_peer_table_cap();
   test_26c5035r_tlvs_service_params_and_coexistence();
+  test_aw_clock_follows_parent();
   printf("PASS: awdl_proto_test (%d checks)\n", g_checks);
   return 0;
 }

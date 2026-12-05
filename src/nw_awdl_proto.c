@@ -237,6 +237,7 @@ void nw_awdl_proto_set_enabled(struct nw_awdl_proto *proto, bool enabled, uint32
     if (!proto->custom_chanseq) reset_default_schedules(proto);
   } else {
     proto->aw_epoch_us = now_ms * 1000ULL;
+    proto->aw_base = 0u;
     proto->last_psf_ms = 0u;
     proto->last_mif_ms = 0u;
   }
@@ -407,30 +408,43 @@ uint32_t nw_awdl_proto_slot_freq_mhz(const struct nw_awdl_proto *proto, uint8_t 
   return ch ? nw_awdl_chan_to_freq(ch) : 0u;
 }
 
-uint32_t nw_awdl_proto_current_freq_mhz(const struct nw_awdl_proto *proto, uint64_t now_ms) {
-  if (!proto || !proto->enabled) return 0u;
-  uint64_t now_us = now_ms * 1000ULL;
+/* AW number at host time now_us: aw_base counts from aw_epoch_us in 16 TU steps (wraps like the 16-bit field). */
+uint64_t nw_awdl_proto_aw_index(const struct nw_awdl_proto *proto, uint64_t now_us) {
+  if (!proto) return 0u;
   uint64_t delta_us = (now_us >= proto->aw_epoch_us) ? (now_us - proto->aw_epoch_us) : 0ULL;
-  uint8_t slot = (uint8_t)((delta_us / 16384ULL) % NW_AWDL_CHANSEQ_LEN);
-  return nw_awdl_proto_slot_freq_mhz(proto, slot, now_ms);
+  return (uint64_t)proto->aw_base + delta_us / NW_AWDL_AW_US;
 }
 
+uint8_t nw_awdl_proto_slot_at(const struct nw_awdl_proto *proto, uint64_t now_us) {
+  return (uint8_t)((nw_awdl_proto_aw_index(proto, now_us) / NW_AWDL_SLOT_AWS) % NW_AWDL_CHANSEQ_LEN);
+}
+
+uint32_t nw_awdl_proto_current_freq_mhz(const struct nw_awdl_proto *proto, uint64_t now_ms) {
+  if (!proto || !proto->enabled) return 0u;
+  return nw_awdl_proto_slot_freq_mhz(proto, nw_awdl_proto_slot_at(proto, now_ms * 1000ULL), now_ms);
+}
+
+/* Time left on the current slot's channel: the rest of this 64 TU slot plus up to 3 following slots on the
+ * same channel, bounded to [20, 256] ms. */
 uint32_t nw_awdl_proto_consecutive_slot_dwell_ms(const struct nw_awdl_proto *proto, uint64_t now_ms) {
   if (!proto || !proto->enabled) return 0u;
   uint64_t now_us = now_ms * 1000ULL;
-  uint64_t delta_us = (now_us >= proto->aw_epoch_us) ? (now_us - proto->aw_epoch_us) : 0ULL;
-  uint8_t slot = (uint8_t)((delta_us / 16384ULL) % NW_AWDL_CHANSEQ_LEN);
+  uint64_t aw = nw_awdl_proto_aw_index(proto, now_us);
+  uint8_t slot = (uint8_t)((aw / NW_AWDL_SLOT_AWS) % NW_AWDL_CHANSEQ_LEN);
   const uint8_t *seq = nw_awdl_proto_is_escalated(proto, now_ms) ? proto->active_chanseq : proto->idle_chanseq;
   uint8_t ch = seq[slot];
   if (ch == 0u) return 0u;
+  uint64_t delta_us = (now_us >= proto->aw_epoch_us) ? (now_us - proto->aw_epoch_us) : 0ULL;
+  uint64_t into_aw_us = delta_us % NW_AWDL_AW_US;
+  uint64_t left_us = (uint64_t)(NW_AWDL_SLOT_AWS - (aw % NW_AWDL_SLOT_AWS)) * NW_AWDL_AW_US - into_aw_us;
   uint32_t run = 1u;
   while (run < 4u && seq[(slot + run) % NW_AWDL_CHANSEQ_LEN] == ch) {
     run++;
   }
-  uint32_t dwell = run * NW_AWDL_SLOT_MS;
+  uint64_t dwell = left_us / 1000ULL + (uint64_t)(run - 1u) * (NW_AWDL_SLOT_US / 1000u);
   if (dwell < 20u) dwell = 20u;
-  if (dwell > 64u) dwell = 64u;
-  return dwell;
+  if (dwell > 256u) dwell = 256u;
+  return (uint32_t)dwell;
 }
 
 bool nw_awdl_proto_ch6_active(const struct nw_awdl_proto *proto, uint64_t now_ms) {
@@ -592,6 +606,9 @@ static void parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size
          * embedded ChanSeq at +33 (min total value len 39 B). */
         if (l >= 33u) {
           peer->aw_seq = get_le16(v + 29u);
+          peer->tx_down_tu = get_le16(v + 1u);
+          peer->has_sync = true;
+          peer->last_next_ch = v[0];
           if (!peer->has_election) {
             memcpy(peer->election.master_addr, v + 21u, 6u);
           }
@@ -712,20 +729,31 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
   proto->election = best;
 
   if (best_peer) {
-    /* Apply phase resync only on parent change or phase drift > 1536 us. */
-    uint64_t expected_epoch = (best_peer->last_rx_ts_us >= best_peer->last_target_tx_us)
-                                  ? (best_peer->last_rx_ts_us - (uint64_t)(best_peer->last_phy_tx_us - best_peer->last_target_tx_us))
-                                  : best_peer->last_rx_ts_us;
-    uint64_t cur_phase = proto->aw_epoch_us % 16384ULL;
-    uint64_t new_phase = expected_epoch % 16384ULL;
-    uint64_t diff = (cur_phase > new_phase) ? (cur_phase - new_phase) : (new_phase - cur_phase);
-    if (diff > 8192ULL) diff = 16384ULL - diff;
-
-    if (parent_changed || diff > NW_AWDL_RESYNC_HYSTERESIS_US) {
-      proto->aw_epoch_us = expected_epoch;
-      proto->stats.resync_count++;
-    } else {
-      proto->stats.resync_suppressed++;
+    /* Follow the sync parent's AW timing: its frame was meant for target_tx (sender clock), went out at phy_tx,
+     * and says the next AW starts tx_down TU after target_tx and the current AW is number aw_seq. Resync only on
+     * parent change or when our AW position drifts more than 1536 us from it. */
+    if (best_peer->has_sync) {
+      uint64_t delay_us = (uint64_t)(uint32_t)(best_peer->last_phy_tx_us - best_peer->last_target_tx_us);
+      if (delay_us > 100000u) delay_us = 0u;
+      uint64_t target_us = best_peer->last_rx_ts_us >= delay_us ? best_peer->last_rx_ts_us - delay_us : 0u;
+      uint64_t down_us = (uint64_t)best_peer->tx_down_tu * 1024u;
+      if (down_us > NW_AWDL_AW_US) down_us = NW_AWDL_AW_US;
+      uint64_t aw_start_us = target_us + down_us >= NW_AWDL_AW_US ? target_us + down_us - NW_AWDL_AW_US : 0u;
+      int64_t our_pos = (int64_t)proto->aw_base * (int64_t)NW_AWDL_AW_US +
+                        ((int64_t)aw_start_us - (int64_t)proto->aw_epoch_us);
+      int64_t their_pos = (int64_t)best_peer->aw_seq * (int64_t)NW_AWDL_AW_US;
+      const int64_t wrap = (int64_t)65536 * (int64_t)NW_AWDL_AW_US;
+      int64_t diff = (our_pos - their_pos) % wrap;
+      if (diff < 0) diff += wrap;
+      if (diff > wrap / 2) diff -= wrap;
+      if (diff < 0) diff = -diff;
+      if (parent_changed || diff > (int64_t)NW_AWDL_RESYNC_HYSTERESIS_US) {
+        proto->aw_epoch_us = aw_start_us;
+        proto->aw_base = best_peer->aw_seq;
+        proto->stats.resync_count++;
+      } else {
+        proto->stats.resync_suppressed++;
+      }
     }
 
     /* Adopt elected Apple Master's country code if local regulatory domain is
@@ -832,8 +860,20 @@ int nw_awdl_proto_ingest_rx(struct nw_awdl_proto *proto, const struct nw_awdl_rx
   peer->last_phy_tx_us = meta->phy_tx_time_us;
   peer->last_target_tx_us = meta->target_tx_time_us;
   parse_peer_tlvs(peer, frame + meta->tlv_offset, meta->tlv_len);
+  if (peer->has_sync) {
+    uint16_t next_aw = (uint16_t)(peer->aw_seq + 1u);
+    proto->stats.last_rx_aw_seq = peer->aw_seq;
+    proto->stats.last_rx_tx_down = peer->tx_down_tu;
+    proto->stats.last_rx_next_ch = peer->last_next_ch;
+    proto->stats.last_rx_c4 = peer->has_chanseq ? peer->chanseq[(next_aw / NW_AWDL_SLOT_AWS) % NW_AWDL_CHANSEQ_LEN] : 0u;
+    proto->stats.last_rx_c1 = peer->has_chanseq ? peer->chanseq[next_aw % NW_AWDL_CHANSEQ_LEN] : 0u;
+  }
 
   nw_awdl_proto_recompute_election(proto, now_ms);
+  if (peer->has_sync) {
+    uint32_t f = nw_awdl_proto_current_freq_mhz(proto, now_ms);
+    proto->stats.last_rx_our_ch = f ? nw_awdl_freq_to_chan(f) : 0u;
+  }
   return 0;
 }
 
@@ -918,8 +958,15 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   /* 1. Synchronization Parameters TLV (0x04, 33 B sync header + 38 B embedded ChanSeq = 71 B) */
   uint8_t sync_v[33u + sizeof(cs_v)];
   memset(sync_v, 0, sizeof(sync_v));
-  sync_v[0] = master_ch;                       /* next AW channel */
-  put_le16(sync_v + 1u, 0u);                   /* tx_down_counter */
+  /* Timing from our AW clock (synced to the parent when we have one): the current AW number, the TU from
+   * now (target TX time) to the next AW, and that AW's channel in the advertised sequence. */
+  uint64_t cur_aw = nw_awdl_proto_aw_index(proto, now_us);
+  uint64_t into_aw_us = (now_us >= proto->aw_epoch_us ? now_us - proto->aw_epoch_us : 0u) % NW_AWDL_AW_US;
+  uint16_t tx_down = (uint16_t)((NW_AWDL_AW_US - into_aw_us + 1023u) / 1024u);
+  uint8_t next_ch = seq[((cur_aw + 1u) / NW_AWDL_SLOT_AWS) % NW_AWDL_CHANSEQ_LEN];
+  proto->aw_seq = (uint16_t)cur_aw;
+  sync_v[0] = next_ch ? next_ch : master_ch;  /* next AW channel */
+  put_le16(sync_v + 1u, tx_down);              /* tx_down_counter */
   sync_v[3] = master_ch;                       /* master channel */
   sync_v[4] = 0u;                              /* guard time */
   put_le16(sync_v + 5u, NW_AWDL_AW_PERIOD_TU); /* AW period */
@@ -1079,7 +1126,6 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
 
   int rc = nw_awdl_build_action_frame(&params, out_frame, out_cap, out_len);
   if (rc == 0) {
-    proto->aw_seq++;
     if (subtype == NW_AWDL_SUBTYPE_PSF) {
       proto->stats.tx_psf++;
       proto->last_psf_ms = now_ms;
