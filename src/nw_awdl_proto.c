@@ -1103,8 +1103,8 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
     if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ARPA, arpa, (uint16_t)(4u + hlen)) != 0) return -1;
   }
 
-  /* 8. Version TLV (0x15, 2 bytes) */
-  uint8_t ver[2] = {NW_AWDL_VERSION_1_0, NW_AWDL_DEVCLASS_MACOS};
+  /* 8. Version TLV (0x15, 2 bytes): the Mac's own protocol version, see NW_AWDL_TLV_VERSION_VALUE. */
+  uint8_t ver[2] = {NW_AWDL_TLV_VERSION_VALUE, NW_AWDL_DEVCLASS_MACOS};
   if (!(proto->omit_mask & NW_AWDL_OMIT_VERSION) &&
       append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_VERSION, ver, sizeof(ver)) != 0) return -1;
 

@@ -48,6 +48,11 @@ extern "C" {
 #define NW_AWDL_MAX_PEERS                16u
 #define NW_AWDL_DEFAULT_METRIC           60u      /* macOS standard non-AC metric */
 #define NW_AWDL_DEVCLASS_MACOS           0x01u
+/* Protocol version carried in the 0x15 TLV (not the 0x10 byte of the action frame header): 26C5035r
+ * IO80211AWDLPeerManager::buildAWDLVersionTlv writes 0xa2. A peer whose version is <= 0x1f is a "legacy"
+ * peer to IO80211AWDLPeer::isLegacyPeerNotRoutable and is only routable once its timeline is within about
+ * 6.5 ms of the Mac's, so a 0x10 here kept the Mac from ever posting us to wifip2pd. */
+#define NW_AWDL_TLV_VERSION_VALUE        0xa2u
 
 /* AWDL TLV types (verified against macOS 27.3 26C5035r IO80211AWDLPeer::printTlv) */
 #define NW_AWDL_TLV_SSTH_REQUEST         0x00u

@@ -463,6 +463,12 @@ static void test_26c5035r_tlvs_service_params_and_coexistence(void) {
   CHECK(memcmp(v + 7u, self_mac, 6u) == 0);
   /* 0x06 ServiceParams: 9 B value (12 B total TLV) when bitmap=0. */
   CHECK(find_tlv(psf, plen, NW_AWDL_TLV_SERVICE_PARAMS, &v, &vl) && vl == 9u);
+  /* 0x15 Version: {0xa2, devclass macOS}, what 26C5035r buildAWDLVersionTlv sends. A version byte <= 0x1f
+   * makes IO80211AWDLPeer::isLegacyPeerNotRoutable demand a tight timeline sync before the peer is ever
+   * routable (and so ever posted to wifip2pd). The AWDL fixed header keeps its own 0x10 version byte. */
+  CHECK(find_tlv(psf, plen, NW_AWDL_TLV_VERSION, &v, &vl) && vl == 2u);
+  CHECK(v[0] == 0xa2u && v[1] == NW_AWDL_DEVCLASS_MACOS);
+  CHECK(psf[NW_IEEE80211_HDR_LEN + 5u] == 0x10u);
 
   /* 2. Exact 26C5035r buildServiceParamTlv (0x06): 12 B empty, 15 B partial, 44 B full. */
   uint8_t sp_buf[NW_AWDL_SERVICE_PARAMS_MAX_TLV_LEN];
