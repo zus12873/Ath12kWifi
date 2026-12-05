@@ -180,6 +180,7 @@ struct nw_awdl_proto {
   uint16_t data_seq;
   uint16_t aw_seq;
   uint8_t presence_mode;
+  bool omit_arpa;        /* diagnostic: leave the ARPA TLV out of MIFs */
 
   /* 16-slot channel sequence (IEEE channel numbers; 0 = off/STA home). */
   uint8_t idle_chanseq[NW_AWDL_CHANSEQ_LEN];

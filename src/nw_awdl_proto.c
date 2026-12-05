@@ -1054,15 +1054,20 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
     tlen += sp_len;
   }
 
-  /* 7. ARPA TLV (0x10) on MIF frames */
-  if (subtype == NW_AWDL_SUBTYPE_MIF && proto->hostname[0] != '\0') {
+  /* 7. ARPA TLV (0x10) on MIF frames: flags, one DNS label (the host name) and a DNS compression pointer
+   * 0xC00C closing the name (".local"), as the open AWDL implementation sends it. Without the pointer macOS
+   * logged "AWDL AF parse error ... reason=1" for runs of our frames, recovering on the occasional PSF.
+   * omit_arpa (diagnostic) leaves the TLV out. */
+  if (subtype == NW_AWDL_SUBTYPE_MIF && proto->hostname[0] != '\0' && !proto->omit_arpa) {
     size_t hlen = strlen(proto->hostname);
     if (hlen > 31u) hlen = 31u;
     uint8_t arpa[36];
     arpa[0] = 0x03u; /* ARPA flags */
     arpa[1] = (uint8_t)hlen;
     memcpy(arpa + 2u, proto->hostname, hlen);
-    if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ARPA, arpa, (uint16_t)(2u + hlen)) != 0) return -1;
+    arpa[2u + hlen] = 0xc0u;
+    arpa[3u + hlen] = 0x0cu;
+    if (append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ARPA, arpa, (uint16_t)(4u + hlen)) != 0) return -1;
   }
 
   /* 8. Version TLV (0x15, 2 bytes) */

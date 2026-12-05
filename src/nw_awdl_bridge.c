@@ -1120,6 +1120,7 @@ void nw_awdl_bridge_step(void) {
   }
   bool rxcfg_reapply = false;
   int rxcfg_now = rt->rxcfg;
+  rt->proto.omit_arpa = (rt->rxcfg & NW_AWDL_RXCFG_NO_ARPA) != 0;
   if (rt->rxcfg != 0 && now_ms >= rt->rxcfg_expire_ms) {
     rt->rxcfg = 0;
     rt->rxcfg_dirty = true;

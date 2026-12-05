@@ -723,6 +723,43 @@ static void test_aw_clock_follows_parent(void) {
   CHECK(slave.stats.resync_count == resyncs);
 }
 
+/* MIF ARPA TLV: flags 0x03, one label (host name), DNS compression pointer 0xC00C; omit_arpa leaves it out. */
+static const uint8_t *find_meta_tlv(const uint8_t *frame, const struct nw_awdl_rx_meta *meta, uint8_t type, uint16_t *len) {
+  size_t pos = meta->tlv_offset, end = (size_t)meta->tlv_offset + meta->tlv_len;
+  while (pos + 3u <= end) {
+    uint16_t l = (uint16_t)(frame[pos + 1u] | (frame[pos + 2u] << 8));
+    if (pos + 3u + l > end) return NULL;
+    if (frame[pos] == type) { *len = l; return frame + pos + 3u; }
+    pos += 3u + l;
+  }
+  return NULL;
+}
+static void test_mif_arpa_tlv(void) {
+  const uint8_t mac[6] = {0x02, 0x44, 0x55, 0x66, 0x77, 0x88};
+  struct nw_awdl_proto p;
+  CHECK(nw_awdl_proto_init(&p, mac, 0u) == 0);
+  nw_awdl_proto_set_enabled(&p, true, NW_AWDL_OPER_MODE_AUTO, 0u);
+  uint8_t frame[NW_AWDL_MAX_FRAME_LEN];
+  size_t flen = 0;
+  struct nw_awdl_rx_meta meta;
+  CHECK(nw_awdl_proto_build_mif(&p, 1000000ULL, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, 1000000ULL, &meta) == NW_MGMT_RX_AWDL_MIF);
+  uint16_t l = 0;
+  const uint8_t *v = find_meta_tlv(frame, &meta, NW_AWDL_TLV_ARPA, &l);
+  size_t hlen = strlen("sheng-macos");
+  CHECK(v != NULL && l == 4u + hlen);
+  CHECK(v && v[0] == 0x03u && v[1] == hlen && memcmp(v + 2, "sheng-macos", hlen) == 0);
+  CHECK(v && v[2u + hlen] == 0xc0u && v[3u + hlen] == 0x0cu);
+  /* PSFs carry no ARPA TLV. */
+  CHECK(nw_awdl_proto_build_psf(&p, 1100000ULL, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, 1100000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(find_meta_tlv(frame, &meta, NW_AWDL_TLV_ARPA, &l) == NULL);
+  p.omit_arpa = true;
+  CHECK(nw_awdl_proto_build_mif(&p, 1200000ULL, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, 1200000ULL, &meta) == NW_MGMT_RX_AWDL_MIF);
+  CHECK(find_meta_tlv(frame, &meta, NW_AWDL_TLV_ARPA, &l) == NULL);
+}
+
 int main(void) {
   test_channel_and_eui64_helpers();
   test_election_tie_breakers_and_rssi_gate();
@@ -731,6 +768,7 @@ int main(void) {
   test_mif_and_peer_table_cap();
   test_26c5035r_tlvs_service_params_and_coexistence();
   test_aw_clock_follows_parent();
+  test_mif_arpa_tlv();
   printf("PASS: awdl_proto_test (%d checks)\n", g_checks);
   return 0;
 }
