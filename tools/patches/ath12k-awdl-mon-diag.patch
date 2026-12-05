@@ -1,11 +1,12 @@
 --- a/wifi7/dp_rx.c
 +++ b/wifi7/dp_rx.c
-@@ -2179,9 +2179,12 @@
+@@ -2179,9 +2179,13 @@
  
  	return ret;
  }
 +
 +extern int nw_awdl_rxcfg_variant(void);
++extern int nw_awdl_rxcfg_md_data(void);
  
  int ath12k_dp_rxdma_ring_sel_config_wcn7850_awdl(struct ath12k_base *ab, int mode)
  {
@@ -13,7 +14,7 @@
  	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
  	struct htt_rx_ring_tlv_filter tlv_filter = {};
  	struct htt_rx_ring_tlv_filter mon_filter = {};
-@@ -2204,6 +2207,7 @@
+@@ -2204,6 +2208,7 @@
  		return ath12k_dp_rxdma_ring_sel_config_wcn7850(ab);
  	}
  
@@ -21,7 +22,25 @@
  	tlv_filter.rx_filter = HTT_RX_TLV_FLAGS_RXDMA_RING;
  	tlv_filter.enable_log_mgmt_type = true;
  	tlv_filter.conf_len_mgmt = HTT_RX_RING_DEFAULT_DMA_LENGTH;
-@@ -2232,6 +2236,29 @@
+@@ -2220,10 +2225,14 @@
+ 	if (mode >= 2) {
+ 		tlv_filter.enable_log_data_type = true;
+ 		tlv_filter.conf_len_data = HTT_RX_RING_DEFAULT_DMA_LENGTH;
+-		tlv_filter.pkt_filter_flags3 |= HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
+-						HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
+-						HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
++		/* MO data only: with the monitor vdev up, MD ("monitor direct") data also takes the frames the AP
++		 * sends this STA, which then never reach REO and en0 stops receiving (cd88w). mDNS discovery over
++		 * AWDL is multicast and comes as MO; MD stays available as a diagnostic (rxcfg bit 4). */
++		tlv_filter.pkt_filter_flags3 |= HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
+ 						HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_UCAST;
++		if (nw_awdl_rxcfg_md_data())
++			tlv_filter.pkt_filter_flags3 |= HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
++							HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_UCAST;
+ 	}
+ 	tlv_filter.offset_valid = true;
+ 	tlv_filter.rx_packet_offset = hal_rx_desc_sz;
+@@ -2232,6 +2241,29 @@
  		ath12k_hal_rx_desc_get_mpdu_start_offset_wcn7850();
  	tlv_filter.rx_msdu_end_offset =
  		ath12k_hal_rx_desc_get_msdu_end_offset_wcn7850();
@@ -51,7 +70,7 @@
  
  	for (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {
  		ring_id = dp->rx_mac_buf_ring[i].ring_id;
-@@ -2255,6 +2282,17 @@
+@@ -2255,13 +2287,25 @@
  	mon_filter.enable_rx_tlv_offset = true;
  	mon_filter.rx_tlv_offset = HTT_RX_RING_PKT_TLV_OFFSET;
  	mon_filter.pkt_filter_flags1 = tlv_filter.pkt_filter_flags1;
@@ -69,6 +88,17 @@
  	if (mode >= 2) {
  		mon_filter.enable_log_data_type = true;
  		mon_filter.conf_len_data = HTT_RX_RING_DEFAULT_DMA_LENGTH;
+-		mon_filter.pkt_filter_flags3 = HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
+-					       HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
+-					       HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
++		mon_filter.pkt_filter_flags3 = HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
+ 					       HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_UCAST;
++		if (nw_awdl_rxcfg_md_data())
++			mon_filter.pkt_filter_flags3 |= HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
++							HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_UCAST;
+ 	}
+ 	for (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {
+ 		if (!dp->rx_mon_status_refill_ring[i].refill_buf_ring.vaddr)
 --- a/wifi7/dp_mon.c
 +++ b/wifi7/dp_mon.c
 @@ -2547,6 +2547,8 @@

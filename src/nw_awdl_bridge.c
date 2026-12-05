@@ -691,6 +691,11 @@ void nw_awdl_mon_dbg(uint32_t idx, uint32_t val) {
   else __atomic_store_n(&rt->mon_dbg[idx], val, __ATOMIC_RELAXED);
 }
 
+int nw_awdl_rxcfg_md_data(void) {
+  struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+  return rt ? ((READ_ONCE(rt->rxcfg) & NW_AWDL_RXCFG_MD_DATA) != 0) : 0;
+}
+
 int nw_awdl_rxcfg_variant(void) {
   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
   return rt ? (READ_ONCE(rt->rxcfg) & NW_AWDL_RXCFG_RING_MASK) : 0;
