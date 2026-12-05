@@ -726,15 +726,17 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
 
   if (best_peer) {
     /* Follow the sync parent's AW timing: its frame was meant for target_tx (sender clock), went out at phy_tx,
-     * and says the next AW starts tx_down TU after target_tx and the current AW is number aw_seq. Resync only on
-     * parent change or when our AW position drifts more than 1536 us from it. */
+     * and says the next 64 TU slot starts tx_down TU after target_tx and the current AW is number aw_seq (AW
+     * aw_seq % 4 of its slot). Real Apple frames show tx_down up to 64 with aw_seq % 4 + tx_down / 16 = 4.
+     * Resync only on parent change or when our AW position drifts more than 1536 us from it. */
     if (best_peer->has_sync) {
       uint64_t delay_us = (uint64_t)(uint32_t)(best_peer->last_phy_tx_us - best_peer->last_target_tx_us);
       if (delay_us > 100000u) delay_us = 0u;
       uint64_t target_us = best_peer->last_rx_ts_us >= delay_us ? best_peer->last_rx_ts_us - delay_us : 0u;
       uint64_t down_us = (uint64_t)best_peer->tx_down_tu * 1024u;
-      if (down_us > NW_AWDL_AW_US) down_us = NW_AWDL_AW_US;
-      uint64_t aw_start_us = target_us + down_us >= NW_AWDL_AW_US ? target_us + down_us - NW_AWDL_AW_US : 0u;
+      if (down_us > NW_AWDL_SLOT_US) down_us = NW_AWDL_SLOT_US;
+      uint64_t slot_start_us = target_us + down_us >= NW_AWDL_SLOT_US ? target_us + down_us - NW_AWDL_SLOT_US : 0u;
+      uint64_t aw_start_us = slot_start_us + (uint64_t)(best_peer->aw_seq % NW_AWDL_SLOT_AWS) * NW_AWDL_AW_US;
       int64_t our_pos = (int64_t)proto->aw_base * (int64_t)NW_AWDL_AW_US +
                         ((int64_t)aw_start_us - (int64_t)proto->aw_epoch_us);
       int64_t their_pos = (int64_t)best_peer->aw_seq * (int64_t)NW_AWDL_AW_US;
@@ -957,11 +959,12 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   uint8_t sync_v[33u + sizeof(cs_v)];
   memset(sync_v, 0, sizeof(sync_v));
   /* Timing from our AW clock (synced to the parent when we have one): the current AW number, the TU from
-   * now (target TX time) to the next AW, and that AW's channel in the advertised sequence. */
+   * now (target TX time) to the next 64 TU slot, and that slot's channel in the advertised sequence. */
   uint64_t cur_aw = nw_awdl_proto_aw_index(proto, now_us);
   uint64_t into_aw_us = (now_us >= proto->aw_epoch_us ? now_us - proto->aw_epoch_us : 0u) % NW_AWDL_AW_US;
-  uint16_t tx_down = (uint16_t)((NW_AWDL_AW_US - into_aw_us + 1023u) / 1024u);
-  uint8_t next_ch = seq[((cur_aw + 1u) / NW_AWDL_SLOT_AWS) % NW_AWDL_CHANSEQ_LEN];
+  uint64_t into_slot_us = (cur_aw % NW_AWDL_SLOT_AWS) * NW_AWDL_AW_US + into_aw_us;
+  uint16_t tx_down = (uint16_t)((NW_AWDL_SLOT_US - into_slot_us + 1023u) / 1024u);
+  uint8_t next_ch = seq[((cur_aw / NW_AWDL_SLOT_AWS) + 1u) % NW_AWDL_CHANSEQ_LEN];
   proto->aw_seq = (uint16_t)cur_aw;
   sync_v[0] = next_ch ? next_ch : master_ch;  /* next AW channel */
   put_le16(sync_v + 1u, tx_down);              /* tx_down_counter */

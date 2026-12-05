@@ -684,7 +684,7 @@ static void test_aw_clock_follows_parent(void) {
   CHECK(!nw_awdl_proto_is_master(&slave));
   CHECK(slave.peers[0].has_sync);
   CHECK(slave.peers[0].aw_seq == 1003u);
-  /* TX down counter = ceil((16384 - 5000) / 1024) = 12 TU; the stats keep what was seen. */
+  /* TX down counter: AW 1003 is the last AW of its slot, so ceil((16384 - 5000) / 1024) = 12 TU to the next slot. */
   CHECK(slave.peers[0].tx_down_tu == 12u);
   CHECK(slave.stats.last_rx_aw_seq == 1003u && slave.stats.last_rx_tx_down == 12u);
 
@@ -709,8 +709,9 @@ static void test_aw_clock_follows_parent(void) {
   CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, mid, &meta) == NW_MGMT_RX_AWDL_PSF);
   CHECK(nw_awdl_proto_ingest_rx(&observer, &meta, frame, flen, mid / 1000u) == 0);
   CHECK(observer.peers[0].aw_seq == 1040u);
-  /* 8 TU if perfectly in phase; the slave runs ~1.6 ms late (down-counter TU rounding + 700 us RX delay). */
-  CHECK(observer.peers[0].tx_down_tu >= 8u && observer.peers[0].tx_down_tu <= 10u);
+  /* Mid AW 1040 is 8 TU into its slot (1040 % 4 == 0), so 56 TU to the next slot if perfectly in phase; the slave
+   * runs ~1.6 ms late (down-counter TU rounding + 700 us RX delay). */
+  CHECK(observer.peers[0].tx_down_tu >= 56u && observer.peers[0].tx_down_tu <= 58u);
 
   /* Small drift is ignored; a later frame with the same clock does not resync. */
   uint32_t resyncs = slave.stats.resync_count;

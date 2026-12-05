@@ -128,7 +128,7 @@ struct nw_awdl_peer {
   uint32_t last_phy_tx_us;
   uint32_t last_target_tx_us;
   uint16_t aw_seq;
-  uint16_t tx_down_tu;   /* sync params: TU from target TX time to the next AW */
+  uint16_t tx_down_tu;   /* sync params: TU from target TX time to the next 64 TU slot */
   uint8_t last_next_ch;
   bool has_sync;
   uint16_t service_sui;
