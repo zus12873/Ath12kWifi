@@ -615,17 +615,16 @@ static void parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size
         break;
       }
       case NW_AWDL_TLV_ELECTION: {
-        /* 26C5035r parseAwdlElectionParamsV1: flags(1), id(2), dist(1), pad(1),
-         * master(6), master_counter(4), master_metric(4), [self_metric(4)] (21..37 B). */
-        if (l >= 21u && !got_v2_election) {
+        /* Election v1 (21 B): flags(1), id(2), dist(1), unknown(1), master(6), master_metric(4),
+         * self_metric(4), unknown(2) (OWL / Wireshark layout). It carries no master counter. */
+        if (l >= 19u && !got_v2_election) {
           peer->election.flags = v[0];
           peer->election.id = get_le16(v + 1u);
           peer->election.dist_to_master = v[3];
           memcpy(peer->election.master_addr, v + 5u, 6u);
           memcpy(peer->election.sync_addr, peer->mac, 6u);
-          peer->election.master_counter = get_le32(v + 11u);
-          peer->election.master_metric = get_le32(v + 15u);
-          peer->election.self_metric = (l >= 23u) ? get_le32(v + 19u) : peer->election.master_metric;
+          peer->election.master_metric = get_le32(v + 11u);
+          peer->election.self_metric = get_le32(v + 15u);
           peer->has_election = true;
         }
         break;
@@ -992,17 +991,20 @@ static int build_sync_action(struct nw_awdl_proto *proto, uint8_t subtype, uint6
   if (!(proto->omit_mask & NW_AWDL_OMIT_CHANSEQ) &&
       append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_CHANSEQ, cs_v, sizeof(cs_v)) != 0) return -1;
 
-  /* 3. Election Parameters v1 TLV (0x05, 23 bytes; matches parseAwdlElectionParamsV1) */
-  uint8_t el1[23];
+  /* 3. Election Parameters v1 TLV (0x05, 21 bytes like Apple's): flags, id, distance, unknown, master(6),
+   *    master metric, self metric, 2 unknown bytes (OWL / Wireshark layout). It used to be 23 bytes with the master
+   *    counter at +11, so a peer read the master counter as the master metric: harmless while we were our own
+   *    master, but once synced to an Apple master its counter (tens of thousands) went there, and macOS logged
+   *    "AWDL AF parse error ... reason=1" for runs of frames (cd88ac). */
+  uint8_t el1[21];
   memset(el1, 0, sizeof(el1));
   el1[0] = proto->election.flags;
   put_le16(el1 + 1u, proto->election.id);
   el1[3] = (uint8_t)(proto->election.dist_to_master & 0xffu);
   el1[4] = 0u;
   memcpy(el1 + 5u, proto->election.master_addr, 6u);
-  put_le32(el1 + 11u, proto->election.master_counter);
-  put_le32(el1 + 15u, proto->election.master_metric);
-  put_le32(el1 + 19u, proto->election.self_metric);
+  put_le32(el1 + 11u, proto->election.master_metric);
+  put_le32(el1 + 15u, proto->election.self_metric);
   if (!(proto->omit_mask & NW_AWDL_OMIT_ELECTION) &&
       append_tlv(tlvs, tlv_cap, &tlen, NW_AWDL_TLV_ELECTION, el1, sizeof(el1)) != 0) return -1;
 

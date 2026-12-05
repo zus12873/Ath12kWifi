@@ -436,9 +436,24 @@ static void test_26c5035r_tlvs_service_params_and_coexistence(void) {
   CHECK(v[6 + 8 * 2] == 6u && v[6 + 8 * 2 + 1] == 81u);
   CHECK(v[6 + 10 * 2] == 149u && v[6 + 10 * 2 + 1] == 125u);
   CHECK(!find_tlv(psf, plen, NW_AWDL_TLV_SERVICE_RESPONSE, NULL, NULL));
-  /* 0x05 Election v1 (23 B) & 0x18 Election v2 (40 B). */
-  CHECK(find_tlv(psf, plen, NW_AWDL_TLV_ELECTION, &v, &vl) && vl == 23u);
+  /* 0x05 Election v1, 21 B like Apple's: flags, id, distance, unknown, master(6), master metric @11,
+   * self metric @15, 2 B unknown (OWL / Wireshark layout; no master counter). */
+#define LE32(b) ((uint32_t)(b)[0] | ((uint32_t)(b)[1] << 8) | ((uint32_t)(b)[2] << 16) | ((uint32_t)(b)[3] << 24))
+  CHECK(find_tlv(psf, plen, NW_AWDL_TLV_ELECTION, &v, &vl) && vl == 21u);
+  CHECK(memcmp(v + 5u, p.election.master_addr, 6u) == 0);
+  CHECK(LE32(v + 11u) == p.election.master_metric);
+  CHECK(LE32(v + 15u) == p.election.self_metric);
+  CHECK(v[19] == 0u && v[20] == 0u);
+  /* 0x18 Election v2, 40 B (matches Apple's frames): master(6), sync parent(6), master counter @12,
+   * distance @16, master metric @20, self metric @24, 8 B zero, self counter @36. */
   CHECK(find_tlv(psf, plen, NW_AWDL_TLV_ELECTION_V2, &v, &vl) && vl == 40u);
+  CHECK(memcmp(v, p.election.master_addr, 6u) == 0 && memcmp(v + 6u, p.election.sync_addr, 6u) == 0);
+  CHECK(LE32(v + 12u) == p.election.master_counter);
+  CHECK(LE32(v + 16u) == (uint32_t)p.election.dist_to_master);
+  CHECK(LE32(v + 20u) == p.election.master_metric && LE32(v + 24u) == p.election.self_metric);
+  CHECK(LE32(v + 28u) == 0u && LE32(v + 32u) == 0u);
+  CHECK(LE32(v + 36u) == p.election.self_counter);
+#undef LE32
   /* 0x0C DataPathState: exact 26C5035r 13 B layout (flags=0x0b22, 3 B country "CN\0",
    * social_map=0x0005, 6 B self_mac). */
   CHECK(find_tlv(psf, plen, NW_AWDL_TLV_DATA_PATH_STATE, &v, &vl) && vl == 13u);
