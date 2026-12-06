@@ -1453,7 +1453,8 @@ static void test_cd88as_clock_sync_and_transfer_escalation(void) {
   CHECK(!nw_awdl_proto_note_tx_eth(&esc, pure_ack, sizeof(pure_ack), 5000u));
   CHECK(!nw_awdl_proto_is_escalated(&esc, 5000u));
 
-  /* TLS Application Data (0x17 0x03 0x03) / PAKE payload on dynamic port 54140 with 32 B TCP header -> MUST escalate. */
+  /* Single small (<= 512 B) TLS AppData / QUIC keepalive packet on TX must NOT escalate on its own;
+   * a burst of >= 3 small data packets within 250 ms OR a large (> 512 B) frame MUST escalate for 1200 ms. */
   uint8_t tls_app[14u + 40u + 32u + 40u];
   memset(tls_app, 0, sizeof(tls_app));
   memcpy(tls_app + 0u, master_mac, 6u);
@@ -1467,11 +1468,32 @@ static void test_cd88as_clock_sync_and_transfer_escalation(void) {
   tls_app[14u + 40u + 12u] = 0x80u; /* data offset = 8 (32 B) */
   tls_app[14u + 40u + 13u] = 0x18u; /* PSH|ACK */
   tls_app[14u + 40u + 32u] = 0x17u; tls_app[14u + 40u + 33u] = 0x03u; tls_app[14u + 40u + 34u] = 0x03u;
-  CHECK(nw_awdl_proto_note_tx_eth(&esc, tls_app, sizeof(tls_app), 5100u));
-  CHECK(nw_awdl_proto_is_escalated(&esc, 7099u));
-  CHECK(!nw_awdl_proto_is_escalated(&esc, 7101u));
+  CHECK(!nw_awdl_proto_note_tx_eth(&esc, tls_app, sizeof(tls_app), 5100u));
+  CHECK(!nw_awdl_proto_is_escalated(&esc, 5100u));
+  CHECK(!nw_awdl_proto_note_tx_eth(&esc, tls_app, sizeof(tls_app), 5150u));
+  CHECK(!nw_awdl_proto_is_escalated(&esc, 5150u));
+  CHECK(nw_awdl_proto_note_tx_eth(&esc, tls_app, sizeof(tls_app), 5200u));
+  CHECK(nw_awdl_proto_is_escalated(&esc, 6399u));
+  CHECK(!nw_awdl_proto_is_escalated(&esc, 6401u));
 
-  /* Unicast UDP QUIC short header (0x43...) -> MUST escalate. */
+  /* Large (> 512 B) TLS AppData frame escalates immediately for 1200 ms. */
+  uint8_t tls_large[14u + 40u + 20u + 600u];
+  memset(tls_large, 0, sizeof(tls_large));
+  memcpy(tls_large + 0u, master_mac, 6u);
+  memcpy(tls_large + 6u, slave_mac, 6u);
+  tls_large[12] = 0x86u; tls_large[13] = 0xddu;
+  tls_large[14] = 0x60u;
+  tls_large[14u + 4u] = (uint8_t)(620u >> 8); tls_large[14u + 5u] = (uint8_t)(620u & 0xffu);
+  tls_large[14u + 6u] = 6u;
+  tls_large[14u + 40u + 0u] = (uint8_t)(54140u >> 8); tls_large[14u + 40u + 1u] = (uint8_t)(54140u & 0xffu);
+  tls_large[14u + 40u + 2u] = (uint8_t)(51234u >> 8); tls_large[14u + 40u + 3u] = (uint8_t)(51234u & 0xffu);
+  tls_large[14u + 40u + 12u] = 0x50u;
+  tls_large[14u + 40u + 13u] = 0x18u;
+  CHECK(nw_awdl_proto_note_tx_eth(&esc, tls_large, sizeof(tls_large), 7000u));
+  CHECK(nw_awdl_proto_is_escalated(&esc, 8199u));
+  CHECK(!nw_awdl_proto_is_escalated(&esc, 8201u));
+
+  /* Single small unicast UDP QUIC short header does NOT escalate alone; 3-pkt burst within 250 ms DOES. */
   uint8_t quic_short[14u + 40u + 8u + 32u];
   memset(quic_short, 0, sizeof(quic_short));
   memcpy(quic_short + 0u, master_mac, 6u);
@@ -1483,9 +1505,11 @@ static void test_cd88as_clock_sync_and_transfer_escalation(void) {
   quic_short[14u + 40u + 0u] = (uint8_t)(54141u >> 8); quic_short[14u + 40u + 1u] = (uint8_t)(54141u & 0xffu);
   quic_short[14u + 40u + 2u] = (uint8_t)(55555u >> 8); quic_short[14u + 40u + 3u] = (uint8_t)(55555u & 0xffu);
   quic_short[14u + 40u + 8u] = 0x43u; /* QUIC 1-RTT short header */
-  CHECK(nw_awdl_proto_note_tx_eth(&esc, quic_short, sizeof(quic_short), 8000u));
-  CHECK(nw_awdl_proto_is_escalated(&esc, 9999u));
-  CHECK(!nw_awdl_proto_is_escalated(&esc, 10001u));
+  CHECK(!nw_awdl_proto_note_tx_eth(&esc, quic_short, sizeof(quic_short), 9000u));
+  CHECK(!nw_awdl_proto_note_tx_eth(&esc, quic_short, sizeof(quic_short), 9050u));
+  CHECK(nw_awdl_proto_note_tx_eth(&esc, quic_short, sizeof(quic_short), 9100u));
+  CHECK(nw_awdl_proto_is_escalated(&esc, 10299u));
+  CHECK(!nw_awdl_proto_is_escalated(&esc, 10301u));
 
   /* Multicast non-mDNS UDP -> must NOT escalate. */
   uint8_t mcast_udp[14u + 40u + 8u + 16u];
@@ -1499,6 +1523,118 @@ static void test_cd88as_clock_sync_and_transfer_escalation(void) {
   mcast_udp[14u + 40u + 2u] = 0x12u; mcast_udp[14u + 40u + 3u] = 0x34u;
   CHECK(!nw_awdl_proto_note_tx_eth(&esc, mcast_udp, sizeof(mcast_udp), 11000u));
   CHECK(!nw_awdl_proto_is_escalated(&esc, 11000u));
+}
+
+/* Regression (cd88at):
+ *  1. Embedded 0x04 SyncParams ChanSeq MUST update peer->chanseq on subsequent sync frames when
+ *     TLV 0x12 is absent (so idle <-> active transitions are tracked), while explicit 0x12 in the
+ *     same frame still takes precedence.
+ *  2. Same-master clock sync outlier |diff| > 500 ms (e.g. 289.2 s cross-tree glitch) MUST be
+ *     rejected cleanly without polluting resync_max_abs_us, resync_over_8ms, ahead_win, or lag_win. */
+static void test_cd88at_chanseq_update_and_sync_outlier(void) {
+  const uint8_t master_mac[6] = {0x02, 0x80, 0x00, 0x00, 0x00, 0x99};
+  const uint8_t slave_mac[6]  = {0x02, 0x80, 0x00, 0x00, 0x00, 0x01};
+  struct nw_awdl_proto master, slave;
+  CHECK(nw_awdl_proto_init(&master, master_mac, 1000u) == 0);
+  CHECK(nw_awdl_proto_init(&slave, slave_mac, 1000u) == 0);
+  nw_awdl_proto_set_country(&master, "CN");
+  nw_awdl_proto_set_country(&slave, "CN");
+  nw_awdl_proto_set_enabled(&master, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  nw_awdl_proto_set_enabled(&slave, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  master.election.self_metric = 500u;
+  master.election.master_metric = 500u;
+
+  uint8_t frame[NW_AWDL_MAX_FRAME_LEN];
+  size_t flen = 0u;
+  struct nw_awdl_rx_meta meta;
+
+  /* Frame 1: master sends idle chanseq [0:149, 2:149, 8:6, 10:149] with both 0x04 and 0x12. */
+  uint64_t t = 2000000ULL;
+  CHECK(nw_awdl_proto_build_psf(&master, t, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, t + 300u, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (t + 300u) / 1000u) == 0);
+  CHECK(slave.peers[0].has_chanseq);
+  CHECK(slave.peers[0].chanseq[1] == 0u && slave.peers[0].chanseq[3] == 0u);
+
+  /* Frame 2: master escalates to active chanseq [0..3:149, 8:6, 9..11:149] and sends ONLY 0x04 (no 0x12). */
+  master.escalate_until_ms = 5000u;
+  master.omit_mask = NW_AWDL_OMIT_CHANSEQ;
+  t += 4u * 16384u;
+  CHECK(nw_awdl_proto_build_psf(&master, t, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, t + 300u, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (t + 300u) / 1000u) == 0);
+  CHECK(slave.peers[0].chanseq[1] == 149u && slave.peers[0].chanseq[3] == 149u);
+
+  /* Frame 3: master returns to idle chanseq (0x04 only) -> peer->chanseq updates back to idle! */
+  master.escalate_until_ms = 0u;
+  t += 4u * 16384u;
+  CHECK(nw_awdl_proto_build_psf(&master, t, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, t + 300u, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (t + 300u) / 1000u) == 0);
+  CHECK(slave.peers[0].chanseq[1] == 0u && slave.peers[0].chanseq[3] == 0u);
+
+  /* Same-master >500 ms outlier (+289.2 s and -289.2 s): MUST be rejected cleanly! */
+  master.omit_mask = 0u;
+  slave.stats.resync_max_abs_us = 0u;
+  uint32_t rs0 = slave.stats.resync_count;
+  uint32_t o8_0 = slave.stats.resync_over_8ms;
+  uint32_t sup0 = slave.stats.resync_suppressed;
+  struct nw_awdl_proto bogus = master;
+  bogus.aw_base = (uint16_t)(master.aw_base + 17650u); /* ~289.2 s AW jump */
+  t += 4u * 16384u;
+  CHECK(nw_awdl_proto_build_psf(&bogus, t, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, t + 300u, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (t + 300u) / 1000u) == 0);
+  CHECK(slave.stats.resync_count == rs0);
+  CHECK(slave.stats.resync_over_8ms == o8_0);
+  CHECK(slave.stats.resync_max_abs_us == 0u);
+  CHECK(slave.stats.resync_suppressed == sup0 + 1u);
+  CHECK(slave.ahead_win_n == 0u && slave.lag_win_n == 0u);
+  int64_t off = clock_pos_us(&slave, t) - clock_pos_us(&master, t);
+  CHECK(off > -2048 && off < 2048);
+
+  /* Inbound RX escalation (nw_awdl_proto_note_rx_eth): small keepalives NEVER escalate
+   * (even 5 consecutive packets), while SYN / port 8770 / large (> 512 B) RX frames DO. */
+  struct nw_awdl_proto rx_esc;
+  CHECK(nw_awdl_proto_init(&rx_esc, slave_mac, 1000u) == 0);
+  nw_awdl_proto_set_country(&rx_esc, "CN");
+  nw_awdl_proto_set_enabled(&rx_esc, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  uint8_t small_rx[14u + 40u + 20u + 32u];
+  memset(small_rx, 0, sizeof(small_rx));
+  memcpy(small_rx, slave_mac, 6u);
+  memcpy(small_rx + 6u, master_mac, 6u);
+  small_rx[12] = 0x86u; small_rx[13] = 0xddu;
+  small_rx[14] = 0x60u;
+  small_rx[14u + 5u] = 52u;
+  small_rx[14u + 6u] = 6u;
+  small_rx[14u + 40u + 0u] = 0xd0u; small_rx[14u + 40u + 1u] = 0x01u;
+  small_rx[14u + 40u + 2u] = 0xd0u; small_rx[14u + 40u + 3u] = 0x02u;
+  small_rx[14u + 40u + 12u] = 0x50u;
+  small_rx[14u + 40u + 13u] = 0x18u;
+  for (unsigned k = 0; k < 5u; k++) {
+    CHECK(!nw_awdl_proto_note_rx_eth(&rx_esc, small_rx, sizeof(small_rx), 2000u + k * 20u));
+  }
+  CHECK(!nw_awdl_proto_is_escalated(&rx_esc, 2100u));
+  uint8_t big_rx[14u + 40u + 20u + 600u];
+  memset(big_rx, 0, sizeof(big_rx));
+  memcpy(big_rx, slave_mac, 6u);
+  memcpy(big_rx + 6u, master_mac, 6u);
+  big_rx[12] = 0x86u; big_rx[13] = 0xddu;
+  big_rx[14] = 0x60u;
+  big_rx[14u + 4u] = (uint8_t)(620u >> 8); big_rx[14u + 5u] = (uint8_t)(620u & 0xffu);
+  big_rx[14u + 6u] = 6u;
+  big_rx[14u + 40u + 12u] = 0x50u;
+  big_rx[14u + 40u + 13u] = 0x18u;
+  CHECK(nw_awdl_proto_note_rx_eth(&rx_esc, big_rx, sizeof(big_rx), 3000u));
+  CHECK(nw_awdl_proto_is_escalated(&rx_esc, 4199u));
+  CHECK(!nw_awdl_proto_is_escalated(&rx_esc, 4201u));
+
+  /* Slot remaining time helper (unclamped 0..66 ms). */
+  uint64_t s_start = rx_esc.aw_epoch_us;
+  CHECK(nw_awdl_proto_slot_remaining_ms(&rx_esc, s_start) == 66u);
+  CHECK(nw_awdl_proto_slot_remaining_ms(&rx_esc, s_start + 16384ULL) == 49u);
+  CHECK(nw_awdl_proto_slot_remaining_ms(&rx_esc, s_start + 55536ULL) == 10u);
+  CHECK(nw_awdl_proto_slot_remaining_ms(&rx_esc, s_start + 65535ULL) == 0u);
 }
 
 int main(void) {
@@ -1518,6 +1654,7 @@ int main(void) {
   test_mif_arpa_tlv();
   test_peer_ready_on_chan_and_slot8_fallback();
   test_cd88as_clock_sync_and_transfer_escalation();
+  test_cd88at_chanseq_update_and_sync_outlier();
   printf("PASS: awdl_proto_test (%d checks)\n", g_checks);
   return 0;
 }

@@ -17,7 +17,7 @@ out.mkdir(parents=True, exist_ok=True)
 subprocess.run(["bash", str(root / "tools/prepare.sh")], check=True)
 
 compiler = shutil.which("clang") or "cc"
-for target in ("wmi.c", "dp_rx.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c", "wifi7/dp_mon.c"):
+for target in ("wmi.c", "dp_rx.c", "dp_peer.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c", "wifi7/dp_mon.c"):
     chk = [
         compiler, "-fsyntax-only", "-std=gnu11", "-w", "-DCONFIG_ATH12K_DEBUG",
         "-include", "lx_pci.h",
@@ -108,6 +108,8 @@ for needle in (
     "NW_AWDL_BRIDGE_SELF_METRIC",
     "NW_AWDL_SLAVE_MIF_PERIOD_MS",
     "void nw_awdl_mon_stat_hook(",
+    "NW_AWDL_STA_STREAM_XFER_GAP_MS",
+    "nw_awdl_proto_note_rx_eth",
 ):
     if needle not in bridge_src:
         raise SystemExit(f"FAIL: src/nw_awdl_bridge.c missing required invariant: {needle}")
@@ -150,6 +152,14 @@ if ("offchan_data ? WMI_OFFCHAN_DATA_TX_SEND_CMDID :" not in wmi_src or
 if ("arg->scan_f_promisc_mode = !(roc_cfg & 1);" not in mac_src or
         "if (roc_cfg & 2)\n\t\t\t\targ->scan_f_passive = 0;" not in mac_src):
     raise SystemExit("FAIL: mac.c AWDL ROC does not honour the rxcfg ROC scan variants")
+if ("if (awdl_roc) {" not in mac_src or
+        "ar->scan.is_roc ? msecs_to_jiffies(150) : 3 * HZ" not in mac_src or
+        "ar->scan.is_roc ? msecs_to_jiffies(150) : 1 * HZ" not in mac_src):
+    raise SystemExit("FAIL: mac.c missing non-blocking AWDL ROC and bounded ROC scan timeouts")
+dp_peer_src = (root / "out/ath12k-src/dp_peer.c").read_text()
+if ("if (!peer_id || peer_id >= ATH12K_DP_PEER_ID_INVALID)" in dp_peer_src or
+        "if (peer_id >= ATH12K_DP_PEER_ID_INVALID)" not in dp_peer_src):
+    raise SystemExit("FAIL: dp_peer.c must allow valid peer_id == 0 (B7 fix)")
 dp_rx_src = (root / "out/ath12k-src/dp_rx.c").read_text()
 if "nw_awdl_is_action_frame(" not in dp_rx_src:
     raise SystemExit("FAIL: dp_rx.c missing nw_awdl_is_action_frame Action RXDMA capture")
@@ -178,7 +188,7 @@ print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c/dp_rx.c/dp_mon
     "hardware_verified": False,
     "sanitizers": ["address", "undefined"],
     "freestanding_checked": True,
-    "patched_ath12k_checked": ["wmi.c", "dp_rx.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c", "wifi7/dp_mon.c"],
+    "patched_ath12k_checked": ["wmi.c", "dp_rx.c", "dp_peer.c", "mac.c", "wifi7/hw.c", "wifi7/dp_rx.c", "wifi7/dp_mon.c"],
     "output": run.stdout.strip(),
     "source_sha256": {
         str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -189,6 +199,8 @@ print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c/dp_rx.c/dp_mon
             root / "src/nw_awdl_bridge.c",
             root / "tests/awdl_proto_test.c",
             root / "tools/patches/ath12k-awdl-live-bridge.patch",
+            root / "tools/patches/ath12k-awdl-roc-nonblocking.patch",
+            root / "tools/patches/ath12k-dp-peer-id-zero.patch",
         ]
     },
 }, indent=2) + "\n")

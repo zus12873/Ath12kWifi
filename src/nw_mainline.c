@@ -57,12 +57,14 @@ static struct nw_vdev_table p2p_vdevs;
 static struct nw_sta_coex_state p2p_coex;
 static struct nw_roc_engine p2p_roc;
 static enum nw_roc_end_reason p2p_preempt_reason;
-#define NW_STA_ACTIVITY_WINDOW_MS 250u
-#define NW_STA_ACTIVITY_HOLD_MS   1000u
-#define NW_STA_ACTIVITY_THRESHOLD 100u
+#define NW_STA_ACTIVITY_WINDOW_MS    250u
+#define NW_STA_ACTIVITY_HOLD_MS      1000u
+#define NW_STA_INTERACTIVE_THRESHOLD 2u
+#define NW_STA_ACTIVITY_THRESHOLD    16u
 static u64 sta_tx_frames;
 static u64 sta_activity_window_ms;
 static u64 sta_activity_sample_frames;
+static u64 sta_interactive_until_ms;
 static u64 sta_high_throughput_until_ms;
 static struct work_struct transmit_work;
 static void transmit(void);
@@ -86,6 +88,8 @@ static void sync_p2p_coex_locked(void) {
     u64 now_ms = lx_now_ms();
     u64 total_frames = (u64)READ_ONCE(nw_wifi_stats.frames) + sta_tx_frames;
     u64 delta = total_frames >= sta_activity_sample_frames ? (total_frames - sta_activity_sample_frames) : 0ULL;
+    if (delta >= NW_STA_INTERACTIVE_THRESHOLD)
+      sta_interactive_until_ms = now_ms + NW_STA_ACTIVITY_HOLD_MS;
     if (delta >= NW_STA_ACTIVITY_THRESHOLD)
       sta_high_throughput_until_ms = now_ms + NW_STA_ACTIVITY_HOLD_MS;
     if (sta_activity_window_ms == 0 || now_ms < sta_activity_window_ms ||
@@ -93,9 +97,12 @@ static void sync_p2p_coex_locked(void) {
       sta_activity_window_ms = now_ms;
       sta_activity_sample_frames = total_frames;
     }
+    p2p_coex.sta_active = sta_interactive_until_ms > now_ms;
     p2p_coex.high_throughput = sta_high_throughput_until_ms > now_ms;
   } else {
+    sta_interactive_until_ms = 0;
     sta_high_throughput_until_ms = 0;
+    p2p_coex.sta_active = false;
     p2p_coex.high_throughput = false;
   }
   nw_vdev_set_primary_state(&p2p_vdevs, p2p_coex.connected, p2p_coex.home_freq_mhz);
@@ -195,6 +202,7 @@ static void clear_connection(unsigned state) {
   status.phy_mode = NW_PHY_NONE; status.mcs = 0; status.nss = 0; status.bw_code = NW_BW_UNKNOWN;
   status.state = state; memset(status.bssid, 0, sizeof(status.bssid));
   status.ssid_len = 0; memset(status.ssid, 0, sizeof(status.ssid)); status.freq_mhz = 0; status.signal_dbm = 0;
+  sta_interactive_until_ms = 0;
   sta_high_throughput_until_ms = 0;
 }
 static void promote_queued_scan_locked(void) {
@@ -321,6 +329,7 @@ int nw_mainline_init(void) {
   sta_tx_frames = 0;
   sta_activity_window_ms = lx_now_ms();
   sta_activity_sample_frames = (u64)READ_ONCE(nw_wifi_stats.frames);
+  sta_interactive_until_ms = 0;
   sta_high_throughput_until_ms = 0;
   nw_awdl_rx_hook_unbind(NULL);
   nw_awdl_bridge_init();

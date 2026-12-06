@@ -245,6 +245,8 @@ void nw_awdl_proto_set_enabled(struct nw_awdl_proto *proto, bool enabled, uint32
   proto->sync_enabled = proto->enabled;
   if (!proto->enabled) {
     proto->escalate_until_ms = 0u;
+    proto->data_burst_win_ms = 0u;
+    proto->data_burst_count = 0u;
     proto->current_slot_freq_mhz = 0u;
     proto->has_master_sync = false;
     proto->ahead_win_n = 0u;
@@ -523,6 +525,13 @@ uint32_t nw_awdl_proto_slot_offset_us(const struct nw_awdl_proto *proto, uint64_
   return (uint32_t)((aw % NW_AWDL_SLOT_AWS) * NW_AWDL_AW_US + delta_us % NW_AWDL_AW_US);
 }
 
+uint32_t nw_awdl_proto_slot_remaining_ms(const struct nw_awdl_proto *proto, uint64_t now_us) {
+  if (!proto || !proto->enabled) return 0u;
+  uint32_t off_us = nw_awdl_proto_slot_offset_us(proto, now_us);
+  if (off_us >= NW_AWDL_SLOT_US) return 0u;
+  return (uint32_t)((NW_AWDL_SLOT_US - off_us + 500u) / 1000u);
+}
+
 uint8_t nw_awdl_proto_peer_chan_at(const struct nw_awdl_proto *proto, const uint8_t mac[6], uint64_t now_us) {
   if (!proto || !mac) return 0u;
   for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
@@ -595,7 +604,8 @@ static struct nw_awdl_peer *find_peer(struct nw_awdl_proto *proto, const uint8_t
   return NULL;
 }
 
-bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, size_t len, uint64_t now_ms) {
+static bool note_eth_escalation(struct nw_awdl_proto *proto, const uint8_t *eth, size_t len,
+                                uint64_t now_ms, bool allow_small_burst) {
   if (!proto || !proto->enabled || !eth || len < 14u + 40u) {
     return false;
   }
@@ -611,11 +621,12 @@ bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, 
   uint8_t next_hdr = ip6[6];
   size_t l4_off = 14u + 40u;
   bool escalate = false;
+  bool small_data = false;
 
   if (next_hdr == 6u && len >= l4_off + 20u) {
-    /* IPv6 TCP: escalate on SYN (0x02), AirDrop port 8770, or any non-empty TCP payload
-     * (TLS ClientHello/AppData, Rapport PAKE/SRP, dynamic-port AirDrop transfers). Pure
-     * 0-payload ACKs/FINs/RSTs do not escalate on their own. */
+    /* IPv6 TCP: immediate escalate on SYN, port 8770, or large (> 512 B) TCP payload.
+     * Small TCP payloads escalate only on TX burst (>= 3 pkts/250 ms) so background
+     * keepalives do not pin AWDL off-channel; 0-payload ACKs/FINs/RSTs never escalate. */
     const uint8_t *tcp = eth + l4_off;
     uint16_t sport = get_be16(tcp + 0u);
     uint16_t dport = get_be16(tcp + 2u);
@@ -624,28 +635,46 @@ bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, 
     if ((tcp_flags & 0x02u) != 0u || sport == 8770u || dport == 8770u) {
       escalate = true;
     } else if (tcp_hlen >= 20u && len > l4_off + tcp_hlen && (ip6_plen == 0u || ip6_plen > tcp_hlen)) {
-      escalate = true;
+      if (len > NW_AWDL_ESCALATION_LARGE_LEN) {
+        escalate = true;
+      } else {
+        small_data = true;
+      }
     }
   } else if (next_hdr == 17u && len >= l4_off + 8u) {
-    /* IPv6 UDP: escalate on mDNS (UDP 5353), QUIC Initial (0xC0..0xCF), or any unicast
-     * UDP payload (QUIC short-header data, dynamic-port Rapport/AirDrop UDP). */
+    /* IPv6 UDP: immediate escalate on mDNS (5353), QUIC Initial (0xC0..0xCF), or
+     * large (> 512 B) unicast UDP payload; small unicast UDP requires a TX burst. */
     const uint8_t *udp = eth + l4_off;
     uint16_t sport = get_be16(udp + 0u);
     uint16_t dport = get_be16(udp + 2u);
     if (sport == 5353u || dport == 5353u) {
       escalate = true;
-    } else if ((eth[0] & 0x01u) == 0u && len > l4_off + 8u && (ip6_plen == 0u || ip6_plen > 8u)) {
+    } else if (len >= l4_off + 8u + 5u && ((udp[8] & 0xf0u) == 0xc0u)) {
       escalate = true;
-    } else if (len >= l4_off + 8u + 5u) {
-      const uint8_t *quic = udp + 8u;
-      if ((quic[0] & 0xf0u) == 0xc0u) {
+    } else if ((eth[0] & 0x01u) == 0u && len > l4_off + 8u && (ip6_plen == 0u || ip6_plen > 8u)) {
+      if (len > NW_AWDL_ESCALATION_LARGE_LEN) {
         escalate = true;
+      } else {
+        small_data = true;
       }
     }
   } else if (next_hdr == 58u && len >= l4_off + 4u) {
     /* IPv6 ICMPv6 Neighbor Solicitation (135) / Advertisement (136) for AWDL link-local peers. */
     uint8_t icmp_type = eth[l4_off];
     if (icmp_type == 135u || icmp_type == 136u) {
+      escalate = true;
+    }
+  }
+
+  if (!escalate && small_data && allow_small_burst) {
+    if (proto->data_burst_win_ms == 0u || now_ms < proto->data_burst_win_ms ||
+        (now_ms - proto->data_burst_win_ms) > NW_AWDL_ESCALATION_BURST_WIN_MS) {
+      proto->data_burst_win_ms = now_ms;
+      proto->data_burst_count = 1u;
+    } else if (proto->data_burst_count < 255u) {
+      proto->data_burst_count++;
+    }
+    if (proto->data_burst_count >= NW_AWDL_ESCALATION_BURST_PKTS) {
       escalate = true;
     }
   }
@@ -663,6 +692,14 @@ bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, 
     proto->stats.escalations++;
   }
   return escalate;
+}
+
+bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, size_t len, uint64_t now_ms) {
+  return note_eth_escalation(proto, eth, len, now_ms, true);
+}
+
+bool nw_awdl_proto_note_rx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, size_t len, uint64_t now_ms) {
+  return note_eth_escalation(proto, eth, len, now_ms, false);
 }
 
 static struct nw_awdl_peer *find_or_alloc_peer(struct nw_awdl_proto *proto, const uint8_t mac[6], uint64_t now_ms) {
@@ -721,6 +758,7 @@ static void parse_chanseq_body(struct nw_awdl_peer *peer, const uint8_t *v, size
 static bool parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size_t len) {
   size_t pos = 0u;
   bool got_v2_election = false;
+  bool got_chanseq_tlv = false;
   bool got_sync = false;
   while (pos + NW_AWDL_TLV_HDR_LEN <= len) {
     uint8_t t = tlvs[pos];
@@ -732,6 +770,7 @@ static bool parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size
     switch (t) {
       case NW_AWDL_TLV_CHANSEQ: {
         parse_chanseq_body(peer, v, l);
+        got_chanseq_tlv = true;
         break;
       }
       case NW_AWDL_TLV_SYNCPARAMS: {
@@ -747,7 +786,7 @@ static bool parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size
             memcpy(peer->election.master_addr, v + 21u, 6u);
           }
         }
-        if (l >= 39u && !peer->has_chanseq) {
+        if (l >= 39u && !got_chanseq_tlv) {
           parse_chanseq_body(peer, v + 33u, l - 33u);
         }
         break;
@@ -924,49 +963,54 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
         proto->stats.last_sync_delay_us = raw_delay_us;
         if (raw_delay_us > proto->stats.max_sync_delay_us) proto->stats.max_sync_delay_us = raw_delay_us;
         if (delay_clamped) proto->stats.sync_delay_clamped++;
-        proto->stats.resync_last_diff_us = (int32_t)diff;
-        uint32_t mag = (uint32_t)(diff < 0 ? -diff : diff);
-        if (mag > proto->stats.resync_max_abs_us) proto->stats.resync_max_abs_us = mag;
-        if (mag > 8192u) proto->stats.resync_over_8ms++;
-        if (diff < -hyst) {
-          proto->ahead_win_n = 0u;
-          if (diff < -(int64_t)NW_AWDL_AW_US) {
-            if (proto->lag_win_n < 0xffffu) proto->lag_win_n++;
-            if (proto->lag_win_n >= 2u) {
+        uint64_t mag64 = (uint64_t)(diff < 0 ? -diff : diff);
+        if (mag64 > (uint64_t)NW_AWDL_MAX_SAME_MASTER_DIFF_US) {
+          proto->stats.resync_suppressed++;
+        } else {
+          uint32_t mag = (uint32_t)mag64;
+          proto->stats.resync_last_diff_us = (int32_t)diff;
+          if (mag > proto->stats.resync_max_abs_us) proto->stats.resync_max_abs_us = mag;
+          if (mag > 8192u) proto->stats.resync_over_8ms++;
+          if (diff < -hyst) {
+            proto->ahead_win_n = 0u;
+            if (diff < -(int64_t)NW_AWDL_AW_US) {
+              if (proto->lag_win_n < 0xffffu) proto->lag_win_n++;
+              if (proto->lag_win_n >= 2u) {
+                proto->aw_epoch_us = aw_start_us;
+                proto->aw_base = best_peer->aw_seq;
+                proto->lag_win_n = 0u;
+                proto->stats.resync_count++;
+              } else {
+                proto->stats.resync_suppressed++;
+              }
+            } else {
               proto->aw_epoch_us = aw_start_us;
               proto->aw_base = best_peer->aw_seq;
               proto->lag_win_n = 0u;
               proto->stats.resync_count++;
-            } else {
-              proto->stats.resync_suppressed++;
+            }
+          } else if (diff > hyst) {
+            proto->lag_win_n = 0u;
+            proto->stats.resync_late_held++;
+            if (proto->ahead_win_n == 0u) {
+              proto->ahead_win_start_ms = now_ms;
+              proto->ahead_win_min_us = mag;
+            } else if (mag < proto->ahead_win_min_us) {
+              proto->ahead_win_min_us = mag;
+            }
+            if (proto->ahead_win_n < 0xffffu) proto->ahead_win_n++;
+            if (proto->ahead_win_n >= NW_AWDL_RESYNC_AHEAD_MIN_FRAMES && now_ms >= proto->ahead_win_start_ms &&
+                now_ms - proto->ahead_win_start_ms >= NW_AWDL_RESYNC_AHEAD_WINDOW_MS) {
+              proto->aw_epoch_us += proto->ahead_win_min_us;
+              proto->ahead_win_n = 0u;
+              proto->stats.resync_count++;
+              proto->stats.resync_ahead_shift++;
             }
           } else {
-            proto->aw_epoch_us = aw_start_us;
-            proto->aw_base = best_peer->aw_seq;
-            proto->lag_win_n = 0u;
-            proto->stats.resync_count++;
-          }
-        } else if (diff > hyst) {
-          proto->lag_win_n = 0u;
-          proto->stats.resync_late_held++;
-          if (proto->ahead_win_n == 0u) {
-            proto->ahead_win_start_ms = now_ms;
-            proto->ahead_win_min_us = (uint32_t)diff;
-          } else if ((uint32_t)diff < proto->ahead_win_min_us) {
-            proto->ahead_win_min_us = (uint32_t)diff;
-          }
-          if (proto->ahead_win_n < 0xffffu) proto->ahead_win_n++;
-          if (proto->ahead_win_n >= NW_AWDL_RESYNC_AHEAD_MIN_FRAMES && now_ms >= proto->ahead_win_start_ms &&
-              now_ms - proto->ahead_win_start_ms >= NW_AWDL_RESYNC_AHEAD_WINDOW_MS) {
-            proto->aw_epoch_us += proto->ahead_win_min_us;
             proto->ahead_win_n = 0u;
-            proto->stats.resync_count++;
-            proto->stats.resync_ahead_shift++;
+            proto->lag_win_n = 0u;
+            proto->stats.resync_suppressed++;
           }
-        } else {
-          proto->ahead_win_n = 0u;
-          proto->lag_win_n = 0u;
-          proto->stats.resync_suppressed++;
         }
       }
     }

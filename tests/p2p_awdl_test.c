@@ -427,7 +427,12 @@ static void test_roc_state_machine(void) {
   CHECK(nw_roc_remaining_dwell_ms(&roc, wrap_t + 12u) == 22u);
   CHECK(nw_roc_can_tx_offchan_with_margin(&roc, awdl_vdev, NW_AWDL_SOCIAL_CH_6_MHZ, wrap_t + 12u, 20u));
   CHECK(!nw_roc_can_tx_offchan_with_margin(&roc, awdl_vdev, NW_AWDL_SOCIAL_CH_6_MHZ, wrap_t + 15u, 20u));
-  CHECK(nw_roc_tick(&roc, wrap_t + 34u) == UINT32_MAX);
+  /* Clamping dwell shortens remaining deadline without extending it. */
+  nw_roc_clamp_dwell(&roc, 20u, wrap_t + 2u);
+  CHECK(roc.dwell_ms == 20u && nw_roc_remaining_dwell_ms(&roc, wrap_t + 12u) == 10u);
+  nw_roc_clamp_dwell(&roc, 50u, wrap_t + 2u);
+  CHECK(roc.dwell_ms == 20u && nw_roc_remaining_dwell_ms(&roc, wrap_t + 12u) == 10u);
+  CHECK(nw_roc_tick(&roc, wrap_t + 22u) == UINT32_MAX);
   CHECK(roc.state == NW_ROC_CANCELLING);
   nw_roc_on_scan_complete(&roc, false);
   CHECK(roc.state == NW_ROC_IDLE && hw.last_ended_reason == NW_ROC_END_EXPIRED);

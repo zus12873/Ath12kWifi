@@ -462,6 +462,17 @@ int nw_roc_on_foreign_chan(struct nw_roc_engine *roc, uint32_t freq_mhz, uint64_
   return 0;
 }
 
+void nw_roc_clamp_dwell(struct nw_roc_engine *roc, uint32_t max_remain_ms, uint64_t now_ms) {
+  if (!roc || roc->state != NW_ROC_ON_CHANNEL) return;
+  if (max_remain_ms < roc->dwell_ms) {
+    roc->dwell_ms = max_remain_ms;
+  }
+  uint64_t max_dl = now_ms + (uint64_t)max_remain_ms + (uint64_t)roc->sw_timeout_grace_ms;
+  if (time_reached(roc->deadline_ms, max_dl)) {
+    roc->deadline_ms = max_dl;
+  }
+}
+
 static int roc_begin_stop(struct nw_roc_engine *roc, enum nw_roc_end_reason reason) {
   if (roc->state == NW_ROC_IDLE) return -ENOENT;
   if (roc->state == NW_ROC_CANCELLING) {

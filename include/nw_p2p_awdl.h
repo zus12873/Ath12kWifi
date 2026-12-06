@@ -108,6 +108,7 @@ struct nw_sta_coex_state {
   bool authenticating;  /* auth / assoc / 4-way handshake in progress */
   bool connected;
   bool high_throughput; /* STA en0 actively streaming high-rate traffic */
+  bool sta_active;      /* STA en0 has recent interactive traffic (ping / SSH / web) */
   uint32_t home_freq_mhz;
 };
 
@@ -261,6 +262,7 @@ int nw_roc_request(struct nw_roc_engine *roc, const struct nw_vdev_table *vdevs,
                    uint32_t freq_mhz, uint32_t dwell_ms, uint64_t now_ms,
                    uint64_t *out_cookie);
 int nw_roc_on_foreign_chan(struct nw_roc_engine *roc, uint32_t freq_mhz, uint64_t now_ms);
+void nw_roc_clamp_dwell(struct nw_roc_engine *roc, uint32_t max_remain_ms, uint64_t now_ms);
 uint32_t nw_roc_tick(struct nw_roc_engine *roc, uint64_t now_ms);
 uint32_t nw_roc_next_wait_ms(const struct nw_roc_engine *roc, uint64_t now_ms);
 uint32_t nw_roc_remaining_dwell_ms(const struct nw_roc_engine *roc, uint64_t now_ms);

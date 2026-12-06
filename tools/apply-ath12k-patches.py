@@ -20,7 +20,9 @@ patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
            ("ath12k-awdl-monitor-vdev.patch", ["mac.c"]),
            ("ath12k-awdl-offchan-data-compl.patch", ["wmi.c"]),
            ("ath12k-awdl-offchan-data-tx.patch", ["wmi.c"]),
-           ("ath12k-awdl-roc-variants.patch", ["mac.c"])]
+           ("ath12k-awdl-roc-variants.patch", ["mac.c"]),
+           ("ath12k-awdl-roc-nonblocking.patch", ["mac.c"]),
+           ("ath12k-dp-peer-id-zero.patch", ["dp_peer.c"])]
 for name, targets in patches:
     patch = root / "tools/patches" / name
     inputs = {}

@@ -746,12 +746,15 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   status.freq_mhz = 5180u;
   lx_shared_spin_unlock(&boundary_lock);
 
-  /* Bug 2 (1): Even with 25 ms ROC channel-switch latency (> 36 - 20 = 16 ms),
-   * awdl_hw_on_roc_ready refreshes hw_roc_start_ms so PSF/MIF TX succeeds! */
+  /* Bug 2 (1): Even with 25 ms ROC channel-switch latency, awdl_hw_on_roc_ready
+   * records real switch latency (>= 25 ms) AND PSF/MIF TX succeeds inside remaining slot! */
   mock_roc_switch_delay_ms = 25u;
   assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, NULL) == 0);
   nw_mainline_run();
   mock_roc_switch_delay_ms = 0u;
+  struct nw_awdl_ua_stats ua_lat;
+  assert(nw_awdl_bridge_ua_stats_get(&ua_lat) == 0);
+  assert(ua_lat.roc_lat_n >= 1u && ua_lat.roc_lat_max_ms >= 25u);
   struct nw_wifi_awdl_status st;
   nw_wifi_awdl_status_get(&st);
   assert(st.enabled == 1u && st.tx_psf >= 1u && st.tx_mif >= 1u);
@@ -1021,20 +1024,41 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   nw_mainline_run();
   starts_after_end = hw_roc_starts;
 
-  /* Light background STA traffic (40 frames/250 ms = 160 pps < 100-frame threshold) must NOT
-   * trip high_throughput, while sustained streaming (>= 100 frames/250 ms = 400 pps) MUST trip
-   * high_throughput and enforce the 250 ms home-channel gap while unescalated! */
-  nw_wifi_stats.frames += 40u;
+  /* Responsive STA activity thresholds: 1 frame/250 ms stays idle, >= 2 frames/250 ms (ping!)
+   * trips interactive sta_active, and >= 16 frames/250 ms (64 pps) trips high_throughput and
+   * enforces the 250 ms home-channel gap while unescalated! */
+  nw_wifi_stats.frames += 1u;
   struct nw_sta_coex_state coex_snap;
   nw_mainline_p2p_coex_get(&coex_snap);
-  assert(coex_snap.connected && !coex_snap.high_throughput && coex_snap.home_freq_mhz == 5180u);
-  nw_wifi_stats.frames += 80u;
+  assert(coex_snap.connected && !coex_snap.sta_active && !coex_snap.high_throughput && coex_snap.home_freq_mhz == 5180u);
+  nw_wifi_stats.frames += 2u;
   nw_mainline_p2p_coex_get(&coex_snap);
-  assert(coex_snap.connected && coex_snap.high_throughput && coex_snap.home_freq_mhz == 5180u);
+  assert(coex_snap.connected && coex_snap.sta_active && !coex_snap.high_throughput && coex_snap.home_freq_mhz == 5180u);
+  nw_wifi_stats.frames += 16u;
+  nw_mainline_p2p_coex_get(&coex_snap);
+  assert(coex_snap.connected && coex_snap.sta_active && coex_snap.high_throughput && coex_snap.home_freq_mhz == 5180u);
   ticks += 160u; /* > 128 ms idle gap, but < 250 ms streaming gap */
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end && p2p_roc.state == NW_ROC_IDLE);
-  ticks += 120u; /* now >= 250 ms since last off-channel ROC end -> allowed with 36 ms dwell! */
+  ticks += 120u; /* now >= 250 ms since last off-channel ROC end -> allowed! */
+  nw_mainline_run();
+  assert(hw_roc_starts == starts_after_end + 1u && p2p_roc.state == NW_ROC_ON_CHANNEL);
+  /* Precedence guard: even when AWDL is escalated (TCP SYN) during STA high_throughput,
+   * escalated MUST NEVER drop the home gap down to 32 ms (must enforce >= 96 ms)! */
+  simulate_hw_roc_expire();
+  nw_mainline_run();
+  starts_after_end = hw_roc_starts;
+  nw_wifi_stats.frames += 20u; /* refresh high_throughput */
+  u8 syn_eth[14 + 40 + 20];
+  memset(syn_eth, 0, sizeof(syn_eth));
+  syn_eth[0] = 0x46; syn_eth[1] = 0x34; syn_eth[5] = 0x09;
+  syn_eth[12] = 0x86; syn_eth[13] = 0xdd; syn_eth[14] = 0x60;
+  syn_eth[14 + 6] = 6u; syn_eth[14 + 40 + 13] = 0x02u; /* TCP SYN -> escalate */
+  assert(nw_wifi_awdl_tx(syn_eth, sizeof(syn_eth)) == 0);
+  ticks += 48u; /* > 32 ms escalated gap, but < 96 ms balanced high_throughput+transfer gap */
+  nw_mainline_run();
+  assert(hw_roc_starts == starts_after_end && p2p_roc.state == NW_ROC_IDLE);
+  ticks += 56u; /* now 104 ms >= 96 ms -> allowed! */
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end + 1u && p2p_roc.state == NW_ROC_ON_CHANNEL);
 
@@ -1326,13 +1350,67 @@ static void awdl_cd88am_unicast_gating_regression(struct net_device *dev) {
   assert(u2.txd_uc_peer_on == u0.txd_uc_peer_on + 1u);
   assert(nw_awdl_bridge_next_wait_ms(100u) > 0u);
 
-  /* Advance to slot 6 (t0 + 400 ms, age 390 ms >= 320 ms hold cap): lp_far drains via fallback. */
+  /* Advance to slot 6 (t0 + 400 ms, age 390 ms < 700 ms hold cap): lp_far MUST STAY HELD
+   * (zero blind off-channel TX across Apple's 524 ms idle gap)! */
   if (hw_roc_running) simulate_hw_roc_expire();
   ticks = t0 + 400u;
   nw_mainline_run();
   nw_mainline_run();
   assert(nw_awdl_bridge_ua_stats_get(&u3) == 0);
-  assert(u3.txd_uc == u0.txd_uc + 2u);
+  assert(u3.txd_uc == u0.txd_uc + 1u);
+
+  /* Advance past 700 ms hold cap (t0 + 720 ms, slot 10, lp_far still NOT on ch 149):
+   * stale lp_far frame MUST be DROPPED instead of force-transmitted off-channel! */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  ticks = t0 + 720u;
+  nw_mainline_run();
+  nw_mainline_run();
+  assert(nw_awdl_bridge_ua_stats_get(&u3) == 0);
+  assert(u3.txd_uc == u0.txd_uc + 1u);
+
+  /* TCP retransmit deduplication in tx_slots: 5 identical unsent IPv6 TCP SYNs to lp_mac
+   * while lp_mac is off-channel (slot 10 -> wait for slot 2) must collapse to 1 TX, while a
+   * distinct seq number is transmitted separately! */
+  {
+    struct nw_awdl_ua_stats d0, d1;
+    assert(nw_awdl_bridge_ua_stats_get(&d0) == 0);
+    /* Refresh master + lp_mac PSFs so neither expires before next slot 2. */
+    assert(nw_awdl_proto_build_psf(&master, ticks * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
+    assert(nw_awdl_mgmt_rx_hook(psf, psf_len, 5745u, -35, ticks * 1000ULL) == 1);
+    assert(nw_awdl_proto_build_psf(&lp_mac, ticks * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
+    assert(nw_awdl_classify_rx_frame(psf, psf_len, 5745u, -38, ticks * 1000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
+    for (size_t off = meta.tlv_offset; off + 3u <= meta.tlv_offset + meta.tlv_len; ) {
+      uint8_t t = psf[off];
+      uint16_t l = (uint16_t)(psf[off + 1u] | (psf[off + 2u] << 8));
+      if (t == NW_AWDL_TLV_CHANSEQ && l >= 8u) { psf[off + 3u + 6u] = 4u; psf[off + 3u + 7u] = 81u; }
+      off += 3u + l;
+    }
+    assert(nw_awdl_mgmt_rx_hook(psf, psf_len, 5745u, -38, ticks * 1000ULL) == 1);
+    nw_mainline_run();
+    /* In slot 0 (next superframe: t0 + 1058 ms), lp_mac is off-channel (ch 4). */
+    if (hw_roc_running) simulate_hw_roc_expire();
+    ticks = t0 + 1058u;
+    nw_mainline_run();
+    u8 syn1[74], syn2[74];
+    memcpy(syn1, uc_eth, sizeof(syn1));
+    syn1[14u + 5u] = 20u; /* ip6 plen = 20 */
+    syn1[14u + 40u + 0u] = 0xc0u; syn1[14u + 40u + 1u] = 0x01u; /* sport */
+    syn1[14u + 40u + 2u] = 0x22u; syn1[14u + 40u + 3u] = 0x42u; /* dport 8770 */
+    syn1[14u + 40u + 4u] = 0x11u; syn1[14u + 40u + 7u] = 0x01u; /* seq 1 */
+    syn1[14u + 40u + 12u] = 0x50u; /* tcp hdr 20 B */
+    memcpy(syn2, syn1, sizeof(syn2));
+    syn2[14u + 40u + 7u] = 0x02u; /* distinct seq 2 */
+    for (unsigned k = 0; k < 5u; k++) assert(nw_wifi_awdl_tx(syn1, sizeof(syn1)) == 0);
+    assert(nw_wifi_awdl_tx(syn2, sizeof(syn2)) == 0);
+    /* Advance to slot 2 (t0 + 1058 + 131 = t0 + 1189 ms): lp_mac is on ch 149 -> exactly 2 frames TX! */
+    if (hw_roc_running) simulate_hw_roc_expire();
+    ticks = t0 + 1189u;
+    nw_mainline_run();
+    nw_mainline_run();
+    assert(nw_awdl_bridge_ua_stats_get(&d1) == 0);
+    assert(d1.txd_uc == d0.txd_uc + 2u);
+    assert(d1.txd_uc_peer_on == d0.txd_uc_peer_on + 2u);
+  }
 
   /* WMI in-flight pacing: once completions are active, Data TX caps in-flight uncompleted frames
    * at 3 so a 1500 B TCP burst (~6.6 ms at 6 Mbps) fits inside the 8 ms end-of-slot guard without
@@ -1342,7 +1420,7 @@ static void awdl_cd88am_unicast_gating_regression(struct net_device *dev) {
   dummy_g[0] = 0x08u; dummy_g[4] = 0x33u; dummy_g[5] = 0x33u;
   for (unsigned k = 0; k < 20u; k++) nw_awdl_mgmt_tx_compl_hook(0u, dummy_g, sizeof(dummy_g));
   if (hw_roc_running) simulate_hw_roc_expire();
-  ticks = t0 + 660u; /* slot 10 on ch 149 */
+  ticks = t0 + 1058u + 660u; /* slot 10 on ch 149 */
   nw_mainline_run();
   nw_mainline_run();
   for (unsigned k = 0; k < 16u; k++) nw_awdl_mgmt_tx_compl_hook(0u, dummy_g, sizeof(dummy_g));
@@ -1386,6 +1464,115 @@ static void awdl_cd88am_unicast_gating_regression(struct net_device *dev) {
   for (unsigned k = 0; k < 64u; k++) {
     assert(nw_wifi_awdl_tx(mc_eth, sizeof(mc_eth)) == 0);
   }
+
+  assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
+  nw_mainline_run();
+  nw_wifi_disconnect();
+  nw_mainline_run();
+  nw_awdl_bridge_register_rx_filter(NULL, NULL);
+  assert(interfaces == interfaces_before && awdl_rx_filter_state == 0 && p2p_roc.state == NW_ROC_IDLE && warn_count == 0);
+}
+
+static void awdl_cd88at_roc_slot_bound_and_sta_coex_regression(struct net_device *dev) {
+  (void)dev;
+  unsigned interfaces_before = interfaces;
+  nw_awdl_bridge_register_rx_filter(mock_awdl_rx_filter, NULL);
+  hw_roc_starts = hw_roc_cancels = hw_roc_last_duration = hw_roc_min_duration = 0;
+  hw_roc_running = false; hw_roc_freq = 0;
+  mock_roc_switch_delay_ms = 0; mock_roc_defer_ready = false;
+  awdl_rx_filter_state = 0; awdl_rx_filter_calls = 0;
+  warn_count = 0;
+
+  /* Associate STA en0 on ch 44 (5220 MHz), Apple CN peer on ch 149 (5745 MHz). */
+  authorized_fixture();
+  lx_shared_spin_lock(&boundary_lock);
+  status.freq_mhz = 5220u;
+  lx_shared_spin_unlock(&boundary_lock);
+  assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, NULL) == 0);
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+
+  struct nw_awdl_proto apple_peer;
+  const u8 apple_mac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x55};
+  assert(nw_awdl_proto_init(&apple_peer, apple_mac, ticks) == 0);
+  nw_awdl_proto_set_country(&apple_peer, "CN");
+  nw_awdl_proto_set_enabled(&apple_peer, true, NW_AWDL_OPER_MODE_AUTO, ticks);
+  apple_peer.election.self_metric = 520u;
+  apple_peer.election.master_metric = 520u;
+  u8 psf[NW_AWDL_MAX_FRAME_LEN];
+  size_t psf_len = 0u;
+  uint64_t t_base = ticks;
+  assert(nw_awdl_proto_build_psf(&apple_peer, t_base * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
+  assert(nw_awdl_mgmt_rx_hook(psf, psf_len, 5745u, -40, t_base * 1000ULL) == 1);
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+
+  /* 1. Late FOREIGN_CHAN arrival (< 16 ms left in an isolated 64 TU slot) MUST cancel immediately
+   *    instead of overrunning 66 ms into slot + 1! */
+  ticks = t_base + 132u; /* start of isolated slot 2 (2 * 65.536 = 131.072 ms; ch 149; slot 3 is 0) */
+  mock_roc_defer_ready = true;
+  unsigned cancels_before = hw_roc_cancels;
+  unsigned rxf_before = awdl_rx_filter_calls;
+  nw_mainline_run();
+  assert(p2p_roc.state == NW_ROC_STARTING && hw_roc_running);
+  ticks += 54u; /* only ~11.5 ms left in slot 2 (< 16 ms floor) */
+  nw_awdl_scan_event_hook(5745u, 1, 0, 0);
+  mock_roc_defer_ready = false;
+  nw_mainline_run();
+  assert(hw_roc_cancels == cancels_before + 1u);
+  assert(p2p_roc.state == NW_ROC_IDLE && !hw_roc_running);
+  /* Aborted late ROC must NOT issue a wasted HTT filter reconfig. */
+  assert(awdl_rx_filter_calls == rxf_before);
+
+  /* 2. Active ROC whose isolated 64 TU slot ends (slot_freq -> 0) MUST cancel cleanly at slot end
+   *    instead of waiting 150 ms SW grace into slot + 1! */
+  ticks = t_base + 656u; /* start of isolated slot 10 (ch 149; slot 11 is 0) */
+  nw_mainline_run();
+  assert(p2p_roc.state == NW_ROC_ON_CHANNEL && hw_roc_running);
+  cancels_before = hw_roc_cancels;
+  ticks += 68u; /* now inside slot 11 (slot_freq == 0), past slot 10 end */
+  nw_mainline_run();
+  assert(hw_roc_cancels == cancels_before + 1u);
+  assert(p2p_roc.state == NW_ROC_IDLE && !hw_roc_running);
+
+  /* 3. Interactive STA traffic (ping: 2 frames every 250 ms, NOT high_throughput) with CN peer:
+   *    across 2 full superframes (2097 ms), EVERY ch 149 slot 2 & 10 MUST fire (>= 4 visits),
+   *    redundant slot 0 MUST be skipped (total ch 149 <= 4), ch 6 MUST be throttled (<= 1),
+   *    and idle maintenance dwell MUST be capped <= 36 ms (>85% en0 home ch 44 airtime)! */
+  ticks = t_base + 1049u; /* align to start of next superframe (16 * 65.536 = 1048.576 ms) */
+  assert(nw_awdl_proto_build_psf(&apple_peer, ticks * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
+  assert(nw_awdl_mgmt_rx_hook(psf, psf_len, 5745u, -40, ticks * 1000ULL) == 1);
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  unsigned rocs_149 = 0u, rocs_6 = 0u, max_idle_dwell = 0u;
+  unsigned roc_age_ms = 0u;
+  for (unsigned step = 0u; step < 132u; step++) { /* 132 * 16 = 2112 ms (~2 superframes) */
+    if ((step % 16u) == 0u) nw_wifi_stats.frames += 2u; /* steady 8 pps interactive ping */
+    if ((step % 64u) == 0u) {
+      assert(nw_awdl_proto_build_psf(&apple_peer, ticks * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
+      assert(nw_awdl_mgmt_rx_hook(psf, psf_len, 5745u, -40, ticks * 1000ULL) == 1);
+    }
+    ticks += 16u;
+    if (hw_roc_running) {
+      roc_age_ms += 16u;
+      if (roc_age_ms >= hw_roc_last_duration) {
+        simulate_hw_roc_expire();
+        roc_age_ms = 0u;
+      }
+    }
+    unsigned prev_starts = hw_roc_starts;
+    nw_mainline_run();
+    if (hw_roc_starts > prev_starts) {
+      roc_age_ms = 0u;
+      if (hw_roc_last_duration > max_idle_dwell) max_idle_dwell = hw_roc_last_duration;
+      if (hw_roc_freq == 5745u) rocs_149++;
+      else if (hw_roc_freq == 2437u) rocs_6++;
+    }
+  }
+  assert(rocs_149 == 4u && rocs_6 <= 1u && max_idle_dwell <= 36u);
 
   assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
   nw_mainline_run();
@@ -1455,6 +1642,7 @@ int main(void) {
   awdl_cd88l_fixes_regression(dev);
   awdl_cd88n_airdrop_discovery_regression(dev);
   awdl_cd88am_unicast_gating_regression(dev);
+  awdl_cd88at_roc_slot_bound_and_sta_coex_regression(dev);
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
   lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }

@@ -35,6 +35,7 @@ extern "C" {
 #define NW_AWDL_MIF_PERIOD_MS            16u      /* Master Indication Frame cadence */
 #define NW_AWDL_RESYNC_HYSTERESIS_US     1536u    /* Avoid jitter-induced phase flaps */
 #define NW_AWDL_MAX_VALID_TX_DELAY_US    8192u    /* Clamp bogus phy_tx - target_tx (> 0.5 AW) to 0 */
+#define NW_AWDL_MAX_SAME_MASTER_DIFF_US  500000u  /* Reject >500 ms same-master cross-tree outliers */
 #define NW_AWDL_RESYNC_AHEAD_WINDOW_MS   3000u    /* frames saying we run ahead must agree this long ... */
 #define NW_AWDL_RESYNC_AHEAD_MIN_FRAMES  8u       /* ... and this many times before the clock moves back */
 #define NW_AWDL_SYNC_MIN_RSSI_DBM        (-65)    /* Sync parent RSSI floor */
@@ -48,7 +49,10 @@ extern "C" {
 #define NW_AWDL_OMIT_SERVICE_TLVS    0x40u
 #define NW_AWDL_OMIT_HT_CAPS         0x80u
 #define NW_AWDL_PEER_EXPIRY_MS           5000u    /* Neighbor timeout */
-#define NW_AWDL_ESCALATION_HOLD_MS       2000u    /* Hold 5 GHz data slots after SYN/TLS/QUIC */
+#define NW_AWDL_ESCALATION_HOLD_MS       1200u    /* Hold 5 GHz data slots after SYN/TLS/QUIC/burst */
+#define NW_AWDL_ESCALATION_BURST_WIN_MS  250u     /* Small-frame TX burst window */
+#define NW_AWDL_ESCALATION_BURST_PKTS    3u       /* Min small data packets in window to escalate */
+#define NW_AWDL_ESCALATION_LARGE_LEN     512u     /* Large data frame immediate escalation threshold */
 #define NW_AWDL_MAX_PEERS                16u
 #define NW_AWDL_DEFAULT_METRIC           60u      /* macOS standard non-AC metric */
 #define NW_AWDL_DEVCLASS_MACOS           0x01u
@@ -245,6 +249,8 @@ struct nw_awdl_proto {
   uint64_t last_psf_ms;
   uint64_t last_mif_ms;
   uint64_t escalate_until_ms;
+  uint64_t data_burst_win_ms;
+  uint8_t data_burst_count;
 
   struct nw_awdl_election_state election;
   struct nw_awdl_peer peers[NW_AWDL_MAX_PEERS];
@@ -280,6 +286,8 @@ uint32_t nw_awdl_proto_current_freq_mhz(const struct nw_awdl_proto *proto, uint6
 uint32_t nw_awdl_proto_consecutive_slot_dwell_ms(const struct nw_awdl_proto *proto, uint64_t now_ms);
 /* Microseconds into the current 64 TU slot at host time now_us (0..65535). */
 uint32_t nw_awdl_proto_slot_offset_us(const struct nw_awdl_proto *proto, uint64_t now_us);
+/* Unclamped milliseconds remaining in the current 64 TU slot at host time now_us (0..66). */
+uint32_t nw_awdl_proto_slot_remaining_ms(const struct nw_awdl_proto *proto, uint64_t now_us);
 /* Channel (IEEE number) the peer's own sequence puts in our slot at now_us; 0 when unknown or off. */
 uint8_t nw_awdl_proto_peer_chan_at(const struct nw_awdl_proto *proto, const uint8_t mac[6], uint64_t now_us);
 /* True when a frame to da can be sent on freq_mhz at now_us: multicast, unknown peer, or peers without
@@ -290,8 +298,11 @@ bool nw_awdl_proto_peer_ready_on_chan(const struct nw_awdl_proto *proto, const u
 bool nw_awdl_proto_ch6_active(const struct nw_awdl_proto *proto, uint64_t now_ms);
 
 /* Inspect outgoing Ethernet/IPv6 frame; escalates to 5 GHz data slots on TCP SYN,
- * TLS ClientHello, or QUIC Initial. Returns true if escalation triggered/refreshed. */
+ * port 8770, mDNS, ICMPv6 NS/NA, QUIC Initial, large (> 512 B) data, or small-frame burst. */
 bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, size_t len, uint64_t now_ms);
+/* Inspect inbound Ethernet/IPv6 frame; escalates on connection triggers (SYN/8770/mDNS/QUIC
+ * Initial/ICMPv6 NS/NA) or large (> 512 B) inbound data, ignoring tiny keepalives. */
+bool nw_awdl_proto_note_rx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, size_t len, uint64_t now_ms);
 
 /* ---- RX Processing, Peer Expiry, & PSF/MIF Synthesis ---- */
 int nw_awdl_proto_ingest_rx(struct nw_awdl_proto *proto, const struct nw_awdl_rx_meta *meta,
