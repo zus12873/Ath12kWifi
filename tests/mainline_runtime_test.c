@@ -1286,8 +1286,8 @@ static void awdl_cd88am_unicast_gating_regression(struct net_device *dev) {
   assert(u3.txd_uc == u0.txd_uc + 2u);
 
   /* WMI in-flight pacing: once completions are active, Data TX caps in-flight uncompleted frames
-   * at 6 so a TCP burst cannot flood WCN7850's off-channel queue and suffer end-of-slot discards;
-   * subsequent completions re-arm tx_kick and drain the rest cleanly. */
+   * at 3 so a 1500 B TCP burst (~6.6 ms at 6 Mbps) fits inside the 8 ms end-of-slot guard without
+   * firmware DISCARD flushes; subsequent completions re-arm tx_kick and drain the rest cleanly. */
   u8 dummy_g[24];
   memset(dummy_g, 0, sizeof(dummy_g));
   dummy_g[0] = 0x08u; dummy_g[4] = 0x33u; dummy_g[5] = 0x33u;
@@ -1303,12 +1303,34 @@ static void awdl_cd88am_unicast_gating_regression(struct net_device *dev) {
   nw_mainline_run();
   nw_mainline_run();
   assert(nw_awdl_bridge_ua_stats_get(&p1) == 0);
-  assert(p1.txd_group == p0.txd_group + 6u);
-  for (unsigned k = 0; k < 6u; k++) nw_awdl_mgmt_tx_compl_hook(0u, dummy_g, sizeof(dummy_g));
+  assert(p1.txd_group == p0.txd_group + 3u);
+  for (unsigned k = 0; k < 3u; k++) nw_awdl_mgmt_tx_compl_hook(0u, dummy_g, sizeof(dummy_g));
   assert(nw_awdl_bridge_next_wait_ms(100u) == 0u);
-  nw_mainline_run();
+  for (unsigned round = 0; round < 4u; round++) {
+    nw_mainline_run();
+    for (unsigned k = 0; k < 3u; k++) nw_awdl_mgmt_tx_compl_hook(0u, dummy_g, sizeof(dummy_g));
+  }
   assert(nw_awdl_bridge_ua_stats_get(&p2) == 0);
   assert(p2.txd_group == p0.txd_group + 10u);
+
+  /* Regression (cd88ao / Root Cause #7): when peer_count drops to 0 (want_rx_mode stays 1),
+   * every subsequent ROC FOREIGN_CHAN ready edge MUST re-apply HTT_RX_RING_SELECTION_CFG(1)
+   * because WCN7850 firmware resets HAL_RXDMA_BUF MO filtering across ROC scan transitions. */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  ticks += 6000u; /* expire all peers so peer_count == 0 and want_rx_mode stays 1 */
+  nw_mainline_run();
+  nw_wifi_awdl_status_get(&st);
+  assert(st.peer_count == 0u && awdl_rx_filter_state == 1);
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  unsigned rxf_before_roc = awdl_rx_filter_calls;
+  ticks += 1024u; /* align to an active idle discovery slot past offchan gap */
+  while (!hw_roc_running && ticks < t0 + 16000u) {
+    ticks += 16u;
+    nw_mainline_run();
+  }
+  assert(hw_roc_running && awdl_rx_filter_state == 1);
+  assert(awdl_rx_filter_calls > rxf_before_roc);
 
   assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
   nw_mainline_run();

@@ -531,7 +531,7 @@ bool nw_awdl_proto_peer_ready_on_chan(const struct nw_awdl_proto *proto, const u
   }
   if (!has_common) return true;
   uint8_t s_now = nw_awdl_proto_slot_at(proto, now_us);
-  uint8_t s_end = nw_awdl_proto_slot_at(proto, now_us + 6000ULL);
+  uint8_t s_end = nw_awdl_proto_slot_at(proto, now_us + 8000ULL);
   return peer->chanseq[s_now] == ch && peer->chanseq[s_end] == ch;
 }
 
@@ -952,18 +952,32 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
           active_used++;
         }
       }
-      /* Preserve social ch 6 in slot 8 when the Master dropped it (e.g. iPhone SDB put
-       * non-social ch 40 in slot 8): 2.4 GHz-associated Macs keep ch 6 in slot 8. */
+      /* Preserve social ch 6 (slot 8) and our regulatory 5 GHz master channel (e.g. ch 149 in CN/US)
+       * when the Master dropped them (iPhone SDB ch 40, or a ch 44-associated Master), so local
+       * Macs on [master_ch, ..., 6, master_ch] never lose overlap slots. */
+      uint8_t master_ch = nw_awdl_proto_master_channel(proto);
       bool has_ch6_master = false;
+      bool has_mch_master = (master_ch == 0u);
       for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
-        if (adopted_active[i] == 6u) {
-          has_ch6_master = true;
-          break;
+        if (adopted_active[i] == 6u) has_ch6_master = true;
+        if (adopted_active[i] == master_ch) has_mch_master = true;
+      }
+      if (!has_ch6_master) {
+        if (adopted_active[8] == 0u && active_used < 12u) {
+          adopted_active[8] = 6u;
+          active_used++;
+        } else if (adopted_active[8] != 0u && adopted_active[8] != master_ch) {
+          adopted_active[8] = 6u;
         }
       }
-      if (!has_ch6_master && adopted_active[8] == 0u && active_used < 12u) {
-        adopted_active[8] = 6u;
-        active_used++;
+      if (!has_mch_master) {
+        if (adopted_active[2] == 0u && active_used < 12u) {
+          adopted_active[2] = master_ch;
+          active_used++;
+        } else if (adopted_active[2] != 0u && adopted_active[2] != 6u) {
+          adopted_active[2] = master_ch;
+        }
+        if (pref_5g == 0u) pref_5g = nw_awdl_chan_to_freq(master_ch);
       }
       /* First pass for idle: sample spaced quarter-superframe slots (0, 4, 8, 12). */
       for (size_t q = 0; q < NW_AWDL_CHANSEQ_LEN && idle_used < 4u; q += 4u) {
@@ -977,10 +991,6 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
           idle_used++;
         }
       }
-      if (!has_ch6_master && adopted_idle[8] == 0u && idle_used < 4u) {
-        adopted_idle[8] = 6u;
-        idle_used++;
-      }
       /* Second pass: capture Apple Low-Power social slots (e.g., slots 2 & 10)
        * or any remaining social channel slots up to 4. */
       for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN && idle_used < 4u; ++i) {
@@ -990,6 +1000,31 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
         if (freq != 0u && nw_awdl_is_supported_channel(freq) && nw_awdl_is_social_channel(freq)) {
           adopted_idle[i] = ch;
           idle_used++;
+        }
+      }
+      /* Guarantee idle schedule also retains ch 6 (slot 8) and master_ch (slot 2 or 12). */
+      bool idle_has_ch6 = false;
+      bool idle_has_mch = (master_ch == 0u);
+      for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+        if (adopted_idle[i] == 6u) idle_has_ch6 = true;
+        if (adopted_idle[i] == master_ch) idle_has_mch = true;
+      }
+      if (!idle_has_ch6) {
+        if (adopted_idle[8] == 0u && idle_used < 4u) {
+          adopted_idle[8] = 6u;
+          idle_used++;
+        } else if (adopted_idle[8] != 0u && adopted_idle[8] != master_ch) {
+          adopted_idle[8] = 6u;
+        }
+      }
+      if (!idle_has_mch) {
+        if (adopted_idle[2] == 0u && idle_used < 4u) {
+          adopted_idle[2] = master_ch;
+          idle_used++;
+        } else if (adopted_idle[12] != 0u && adopted_idle[12] != 6u) {
+          adopted_idle[12] = master_ch;
+        } else if (adopted_idle[4] != 0u && adopted_idle[4] != 6u) {
+          adopted_idle[4] = master_ch;
         }
       }
       if (active_used > 0u) {

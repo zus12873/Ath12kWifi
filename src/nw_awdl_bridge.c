@@ -43,7 +43,7 @@
 #define NW_AWDL_DIAG_INTERVAL_MS      30000u
 #define NW_AWDL_UC_HOLD_MAX_MS        320u
 #define NW_AWDL_RX_DEDUP_SLOTS        16u
-#define NW_AWDL_TX_INFLIGHT_CAP       6u
+#define NW_AWDL_TX_INFLIGHT_CAP       3u
 #define NW_AWDL_TX_INFLIGHT_STALE_US  80000ULL
 
 struct nw_awdl_rx_dedup {
@@ -1101,7 +1101,13 @@ void nw_awdl_bridge_drain_scan_events(void) {
 
   struct nw_roc_engine *roc = nw_mainline_p2p_roc();
   if (!roc) return;
-  if (ev_foreign) (void)nw_roc_on_foreign_chan(roc, ev_freq, lx_now_ms());
+  if (ev_foreign) {
+    (void)nw_roc_on_foreign_chan(roc, ev_freq, lx_now_ms());
+    /* WCN7850 firmware resets HAL_RXDMA_BUF MO filtering across ROC scan
+     * transitions; invalidate rx_filter_mode so each ready ROC re-applies
+     * HTT_RX_RING_SELECTION_CFG even when peer_count == 0 or on home ch. */
+    rt->rx_filter_mode = -1;
+  }
   if (ev_complete) nw_roc_on_scan_complete(roc, ev_error);
 }
 
@@ -1618,6 +1624,11 @@ void nw_awdl_bridge_step(void) {
             /* Drain synchronous WMI_SCAN_EVENT_FOREIGN_CHAN right away so frames
              * transmit with full dwell margin instead of waiting for the next slot. */
             nw_awdl_bridge_drain_scan_events();
+            if (rt->p2p_started && rt->rx_filter_mode < 0) {
+              bool roc_offchan = rt->hw_roc_active && rt->hw_roc_ready && rt->hw_roc_freq_mhz != 0u &&
+                                 (awdl_only || rt->hw_roc_freq_mhz != rt->last_home_freq_mhz);
+              awdl_hw_set_rx_filter(rt, (peer_count > 0u && (roc_offchan || awdl_only)) ? 2 : 1);
+            }
           }
         }
       }
