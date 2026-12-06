@@ -246,6 +246,11 @@ void nw_awdl_proto_set_enabled(struct nw_awdl_proto *proto, bool enabled, uint32
   if (!proto->enabled) {
     proto->escalate_until_ms = 0u;
     proto->current_slot_freq_mhz = 0u;
+    proto->has_master_sync = false;
+    proto->ahead_win_n = 0u;
+    proto->lag_win_n = 0u;
+    proto->last_diff_rx_ts_us = 0u;
+    proto->last_diff_sync_seq = 0u;
     memset(proto->peers, 0, sizeof(proto->peers));
     proto->peer_count = 0u;
     reset_self_election(proto);
@@ -253,6 +258,11 @@ void nw_awdl_proto_set_enabled(struct nw_awdl_proto *proto, bool enabled, uint32
   } else {
     proto->aw_epoch_us = now_ms * 1000ULL;
     proto->aw_base = 0u;
+    proto->has_master_sync = false;
+    proto->ahead_win_n = 0u;
+    proto->lag_win_n = 0u;
+    proto->last_diff_rx_ts_us = 0u;
+    proto->last_diff_sync_seq = 0u;
     proto->last_psf_ms = 0u;
     proto->last_mif_ms = 0u;
   }
@@ -597,12 +607,15 @@ bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, 
   if ((ip6[0] >> 4) != 6u) {
     return false;
   }
+  uint16_t ip6_plen = get_be16(ip6 + 4u);
   uint8_t next_hdr = ip6[6];
   size_t l4_off = 14u + 40u;
   bool escalate = false;
 
   if (next_hdr == 6u && len >= l4_off + 20u) {
-    /* IPv6 TCP: escalate on SYN (0x02), TLS ClientHello (0x16 0x03), or AirDrop port 8770. */
+    /* IPv6 TCP: escalate on SYN (0x02), AirDrop port 8770, or any non-empty TCP payload
+     * (TLS ClientHello/AppData, Rapport PAKE/SRP, dynamic-port AirDrop transfers). Pure
+     * 0-payload ACKs/FINs/RSTs do not escalate on their own. */
     const uint8_t *tcp = eth + l4_off;
     uint16_t sport = get_be16(tcp + 0u);
     uint16_t dport = get_be16(tcp + 2u);
@@ -610,18 +623,18 @@ bool nw_awdl_proto_note_tx_eth(struct nw_awdl_proto *proto, const uint8_t *eth, 
     size_t tcp_hlen = (size_t)((tcp[12] >> 4) & 0x0fu) * 4u;
     if ((tcp_flags & 0x02u) != 0u || sport == 8770u || dport == 8770u) {
       escalate = true;
-    } else if (tcp_hlen >= 20u && len >= l4_off + tcp_hlen + 3u) {
-      const uint8_t *app = eth + l4_off + tcp_hlen;
-      if (app[0] == 0x16u && app[1] == 0x03u && app[2] <= 0x04u) {
-        escalate = true;
-      }
+    } else if (tcp_hlen >= 20u && len > l4_off + tcp_hlen && (ip6_plen == 0u || ip6_plen > tcp_hlen)) {
+      escalate = true;
     }
   } else if (next_hdr == 17u && len >= l4_off + 8u) {
-    /* IPv6 UDP: escalate on mDNS (UDP 5353, _airdrop._tcp) or QUIC Initial (0xC0..0xCF). */
+    /* IPv6 UDP: escalate on mDNS (UDP 5353), QUIC Initial (0xC0..0xCF), or any unicast
+     * UDP payload (QUIC short-header data, dynamic-port Rapport/AirDrop UDP). */
     const uint8_t *udp = eth + l4_off;
     uint16_t sport = get_be16(udp + 0u);
     uint16_t dport = get_be16(udp + 2u);
     if (sport == 5353u || dport == 5353u) {
+      escalate = true;
+    } else if ((eth[0] & 0x01u) == 0u && len > l4_off + 8u && (ip6_plen == 0u || ip6_plen > 8u)) {
       escalate = true;
     } else if (len >= l4_off + 8u + 5u) {
       const uint8_t *quic = udp + 8u;
@@ -705,9 +718,10 @@ static void parse_chanseq_body(struct nw_awdl_peer *peer, const uint8_t *v, size
   }
 }
 
-static void parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size_t len) {
+static bool parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size_t len) {
   size_t pos = 0u;
   bool got_v2_election = false;
+  bool got_sync = false;
   while (pos + NW_AWDL_TLV_HDR_LEN <= len) {
     uint8_t t = tlvs[pos];
     uint16_t l = get_le16(tlvs + pos + 1u);
@@ -727,6 +741,7 @@ static void parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size
           peer->aw_seq = get_le16(v + 29u);
           peer->tx_down_tu = get_le16(v + 1u);
           peer->has_sync = true;
+          got_sync = true;
           peer->last_next_ch = v[0];
           if (!peer->has_election) {
             memcpy(peer->election.master_addr, v + 21u, 6u);
@@ -803,6 +818,7 @@ static void parse_peer_tlvs(struct nw_awdl_peer *peer, const uint8_t *tlvs, size
     }
     pos += l;
   }
+  return got_sync;
 }
 
 void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_ms) {
@@ -839,10 +855,14 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
     }
   }
 
-  bool parent_changed = memcmp(proto->election.sync_addr, best.sync_addr, 6u) != 0 ||
-                        memcmp(proto->election.master_addr, best.master_addr, 6u) != 0;
+  bool master_changed = memcmp(proto->election.master_addr, best.master_addr, 6u) != 0;
+  bool parent_changed = master_changed ||
+                        memcmp(proto->election.sync_addr, best.sync_addr, 6u) != 0;
   if (parent_changed) {
     proto->stats.elections_changed++;
+  }
+  if (master_changed) {
+    proto->has_master_sync = false;
   }
   proto->election = best;
 
@@ -850,11 +870,24 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
     /* Follow the sync parent's AW timing: its frame was meant for target_tx (sender clock), went out at phy_tx,
      * and says the next 64 TU slot starts tx_down TU after target_tx and the current AW is number aw_seq (AW
      * aw_seq % 4 of its slot). Real Apple frames show tx_down up to 64 with aw_seq % 4 + tx_down / 16 = 4.
-     * Resync only on parent change or when our AW position drifts more than 1536 us from it. */
+     *
+     * Guards against three hardware clock-corruption modes observed on cd88ar:
+     *   1. Only frames that carried TLV 0x04 advance peer->last_sync_seq / last_sync_* timestamps.
+     *   2. Same-master sync_addr hops (another slave echoing master_counter + 1) go through the minimum-delay
+     *      filter instead of blindly snapping to a late RX stamp; strict monotonicity on last_sync_seq prevents
+     *      replaying an earlier peer's stale frame if sync_addr flips back.
+     *   3. Bogus phy_tx - target_tx > NW_AWDL_MAX_VALID_TX_DELAY_US (8192 us) clamps delay_us to 0 (safe
+     *      direction: never fabricates a negative diff) and huge negative jumps (diff < -1 AW) require 2
+     *      consecutive fresh frames before moving aw_epoch_us. */
     if (best_peer->has_sync) {
-      uint64_t delay_us = (uint64_t)(uint32_t)(best_peer->last_phy_tx_us - best_peer->last_target_tx_us);
-      if (delay_us > 100000u) delay_us = 0u;
-      uint64_t target_us = best_peer->last_rx_ts_us >= delay_us ? best_peer->last_rx_ts_us - delay_us : 0u;
+      uint32_t raw_delay_us = (uint32_t)(best_peer->last_sync_phy_tx_us - best_peer->last_sync_target_tx_us);
+      uint64_t delay_us = (uint64_t)raw_delay_us;
+      bool delay_clamped = false;
+      if (delay_us > NW_AWDL_MAX_VALID_TX_DELAY_US) {
+        delay_us = 0u;
+        delay_clamped = true;
+      }
+      uint64_t target_us = best_peer->last_sync_rx_ts_us >= delay_us ? best_peer->last_sync_rx_ts_us - delay_us : 0u;
       uint64_t down_us = (uint64_t)best_peer->tx_down_tu * 1024u;
       if (down_us > NW_AWDL_SLOT_US) down_us = NW_AWDL_SLOT_US;
       uint64_t slot_start_us = target_us + down_us >= NW_AWDL_SLOT_US ? target_us + down_us - NW_AWDL_SLOT_US : 0u;
@@ -867,30 +900,54 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
       if (diff < 0) diff += wrap;
       if (diff > wrap / 2) diff -= wrap;
       /* Minimum-delay filter. Host RX stamps are only ever late (ring processing, up to hundreds of ms), and a
-       * late stamp makes diff positive. So a frame with diff < -hysteresis proves we lag and is adopted at once;
-       * frames with diff > hysteresis move the clock only if every fresh parent frame says so for
-       * NW_AWDL_RESYNC_AHEAD_WINDOW_MS / NW_AWDL_RESYNC_AHEAD_MIN_FRAMES, and then by the smallest drift seen.
-       * Each fresh parent frame is judged once; recomputes on stale data change nothing. */
-      bool fresh = best_peer->last_rx_ts_us != proto->last_diff_rx_ts_us;
+       * late stamp makes diff positive. So a frame with -1 AW <= diff < -hysteresis proves we lag and is adopted
+       * at once; huge jumps (diff < -1 AW) require 2 consecutive fresh frames; frames with diff > hysteresis move
+       * the clock only if every fresh sync frame says so for NW_AWDL_RESYNC_AHEAD_WINDOW_MS /
+       * NW_AWDL_RESYNC_AHEAD_MIN_FRAMES, and then by the smallest drift seen. */
+      bool fresh = best_peer->last_sync_seq > proto->last_diff_sync_seq;
       const int64_t hyst = (int64_t)NW_AWDL_RESYNC_HYSTERESIS_US;
-      if (parent_changed) {
-        proto->last_diff_rx_ts_us = best_peer->last_rx_ts_us;
+      if (master_changed || !proto->has_master_sync) {
+        proto->last_diff_rx_ts_us = best_peer->last_sync_rx_ts_us;
+        proto->last_diff_sync_seq = best_peer->last_sync_seq;
+        proto->has_master_sync = true;
         proto->aw_epoch_us = aw_start_us;
         proto->aw_base = best_peer->aw_seq;
         proto->ahead_win_n = 0u;
+        proto->lag_win_n = 0u;
+        proto->stats.last_sync_delay_us = raw_delay_us;
+        if (raw_delay_us > proto->stats.max_sync_delay_us) proto->stats.max_sync_delay_us = raw_delay_us;
+        if (delay_clamped) proto->stats.sync_delay_clamped++;
         proto->stats.resync_count++;
       } else if (fresh) {
-        proto->last_diff_rx_ts_us = best_peer->last_rx_ts_us;
+        proto->last_diff_rx_ts_us = best_peer->last_sync_rx_ts_us;
+        proto->last_diff_sync_seq = best_peer->last_sync_seq;
+        proto->stats.last_sync_delay_us = raw_delay_us;
+        if (raw_delay_us > proto->stats.max_sync_delay_us) proto->stats.max_sync_delay_us = raw_delay_us;
+        if (delay_clamped) proto->stats.sync_delay_clamped++;
         proto->stats.resync_last_diff_us = (int32_t)diff;
         uint32_t mag = (uint32_t)(diff < 0 ? -diff : diff);
         if (mag > proto->stats.resync_max_abs_us) proto->stats.resync_max_abs_us = mag;
         if (mag > 8192u) proto->stats.resync_over_8ms++;
         if (diff < -hyst) {
-          proto->aw_epoch_us = aw_start_us;
-          proto->aw_base = best_peer->aw_seq;
           proto->ahead_win_n = 0u;
-          proto->stats.resync_count++;
+          if (diff < -(int64_t)NW_AWDL_AW_US) {
+            if (proto->lag_win_n < 0xffffu) proto->lag_win_n++;
+            if (proto->lag_win_n >= 2u) {
+              proto->aw_epoch_us = aw_start_us;
+              proto->aw_base = best_peer->aw_seq;
+              proto->lag_win_n = 0u;
+              proto->stats.resync_count++;
+            } else {
+              proto->stats.resync_suppressed++;
+            }
+          } else {
+            proto->aw_epoch_us = aw_start_us;
+            proto->aw_base = best_peer->aw_seq;
+            proto->lag_win_n = 0u;
+            proto->stats.resync_count++;
+          }
         } else if (diff > hyst) {
+          proto->lag_win_n = 0u;
           proto->stats.resync_late_held++;
           if (proto->ahead_win_n == 0u) {
             proto->ahead_win_start_ms = now_ms;
@@ -908,6 +965,7 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
           }
         } else {
           proto->ahead_win_n = 0u;
+          proto->lag_win_n = 0u;
           proto->stats.resync_suppressed++;
         }
       }
@@ -1065,6 +1123,9 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
     }
   } else if (parent_changed) {
     /* Reverted to self-master: restore configured or country-default schedule. */
+    proto->has_master_sync = false;
+    proto->ahead_win_n = 0u;
+    proto->lag_win_n = 0u;
     if (proto->custom_chanseq) {
       memcpy(proto->idle_chanseq, proto->configured_idle_chanseq, sizeof(proto->idle_chanseq));
       memcpy(proto->active_chanseq, proto->configured_active_chanseq, sizeof(proto->active_chanseq));
@@ -1104,9 +1165,15 @@ int nw_awdl_proto_ingest_rx(struct nw_awdl_proto *proto, const struct nw_awdl_rx
   peer->last_rx_ts_us = meta->rx_ts_us;
   peer->last_phy_tx_us = meta->phy_tx_time_us;
   peer->last_target_tx_us = meta->target_tx_time_us;
-  parse_peer_tlvs(peer, frame + meta->tlv_offset, meta->tlv_len);
+  bool got_sync = parse_peer_tlvs(peer, frame + meta->tlv_offset, meta->tlv_len);
+  if (got_sync) {
+    peer->last_sync_seq = ++proto->sync_rx_seq;
+    peer->last_sync_rx_ts_us = meta->rx_ts_us;
+    peer->last_sync_phy_tx_us = meta->phy_tx_time_us;
+    peer->last_sync_target_tx_us = meta->target_tx_time_us;
+  }
   note_rx_alignment(proto, peer, meta);
-  if (peer->has_sync) {
+  if (got_sync) {
     uint16_t next_aw = (uint16_t)(peer->aw_seq + 1u);
     proto->stats.last_rx_aw_seq = peer->aw_seq;
     proto->stats.last_rx_tx_down = peer->tx_down_tu;

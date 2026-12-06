@@ -1260,6 +1260,247 @@ static void test_peer_ready_on_chan_and_slot8_fallback(void) {
         cn_slave.idle_chanseq[8] == 6u && cn_slave.idle_chanseq[10] == 149u);
 }
 
+/* Regression (cd88as):
+ *  1. Auxiliary Action frames without TLV 0x04 must not overwrite sync timestamps or create fake drift.
+ *  2. Same-master sync_addr switches (another slave echoes master_counter + 1) must go through the
+ *     minimum-delay filter instead of blindly adopting late RX timestamps, and switching back to an
+ *     earlier peer must not replay its already-processed sync frame.
+ *  3. Bogus phy_tx - target_tx > 8192 us (e.g. 70-99 ms on real Apple peers) must clamp delay_us to 0
+ *     rather than slamming aw_epoch_us 1 full slot into the past.
+ *  4. Single-frame huge negative jumps (diff < -16384 us) require 2 consecutive fresh frames before moving
+ *     aw_epoch_us, while genuine small/medium lag (-6 ms) still snaps on 1 frame.
+ *  5. Ongoing IPv6 TCP payload (TLS AppData / Rapport PAKE on dynamic ports) and unicast UDP payload
+ *     (QUIC short header) must refresh 5 GHz escalation; pure 0-payload TCP ACKs and non-mDNS multicast
+ *     UDP must not escalate. */
+static void test_cd88as_clock_sync_and_transfer_escalation(void) {
+  const uint8_t master_mac[6] = {0x02, 0x70, 0x00, 0x00, 0x00, 0x99};
+  const uint8_t peer_b_mac[6] = {0x02, 0x70, 0x00, 0x00, 0x00, 0x55};
+  const uint8_t slave_mac[6]  = {0x02, 0x70, 0x00, 0x00, 0x00, 0x01};
+  struct nw_awdl_proto master, peer_b, slave;
+  CHECK(nw_awdl_proto_init(&master, master_mac, 0u) == 0);
+  CHECK(nw_awdl_proto_init(&peer_b, peer_b_mac, 0u) == 0);
+  CHECK(nw_awdl_proto_init(&slave, slave_mac, 0u) == 0);
+  nw_awdl_proto_set_enabled(&master, true, NW_AWDL_OPER_MODE_AUTO, 0u);
+  nw_awdl_proto_set_enabled(&peer_b, true, NW_AWDL_OPER_MODE_AUTO, 0u);
+  nw_awdl_proto_set_enabled(&slave, true, NW_AWDL_OPER_MODE_AUTO, 333u);
+
+  master.election.self_metric = 500u;
+  master.election.master_metric = 500u;
+  master.election.master_counter = 100u;
+  master.election.self_counter = 100u;
+  master.aw_epoch_us = 2000000ULL;
+  master.aw_base = 1000u;
+
+  /* Peer B follows the same master with master_counter = 101 (simulating a slave echoing the counter tick). */
+  peer_b.election = master.election;
+  peer_b.election.dist_to_master = 1u;
+  memcpy(peer_b.election.sync_addr, master_mac, 6u);
+  peer_b.election.self_metric = 60u;
+  peer_b.election.master_counter = 101u;
+  peer_b.aw_epoch_us = master.aw_epoch_us;
+  peer_b.aw_base = master.aw_base;
+
+  uint8_t frame[NW_AWDL_MAX_FRAME_LEN];
+  size_t flen = 0u;
+  struct nw_awdl_rx_meta meta;
+
+  /* Initial sync to master. */
+  uint64_t t = 2000000ULL + 3u * 16384u + 5000u;
+  CHECK(nw_awdl_proto_build_psf(&master, t, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, t + 300u, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (t + 300u) / 1000u) == 0);
+  CHECK(!nw_awdl_proto_is_master(&slave));
+  int64_t off = clock_pos_us(&slave, t) - clock_pos_us(&master, t);
+  CHECK(off > -2048 && off < 2048);
+
+  /* (1) Non-0x04 auxiliary Action frame from sync parent arriving 500 ms later must NOT cause drift or resync. */
+  uint32_t rs = slave.stats.resync_count;
+  uint32_t held = slave.stats.resync_late_held;
+  uint32_t over8 = slave.stats.resync_over_8ms;
+  uint64_t epoch_before = slave.aw_epoch_us;
+  uint8_t aux_tlv[6] = {NW_AWDL_TLV_SERVICE_RESPONSE, 0x03u, 0x00u, 0x01u, 0x02u, 0x03u};
+  struct nw_awdl_action_tx_params aux_p;
+  memset(&aux_p, 0, sizeof(aux_p));
+  memset(aux_p.da, 0xff, 6u);
+  memcpy(aux_p.sa, master_mac, 6u);
+  memcpy(aux_p.bssid, nw_awdl_default_bssid, 6u);
+  aux_p.version = NW_AWDL_VERSION_1_0;
+  aux_p.subtype = NW_AWDL_SUBTYPE_MIF;
+  aux_p.phy_tx_time_us = (uint32_t)(t + 500000u);
+  aux_p.target_tx_time_us = (uint32_t)(t + 500000u);
+  aux_p.tlv_payload = aux_tlv;
+  aux_p.tlv_len = sizeof(aux_tlv);
+  CHECK(nw_awdl_build_action_frame(&aux_p, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, t + 500300u, &meta) == NW_MGMT_RX_AWDL_MIF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (t + 500300u) / 1000u) == 0);
+  CHECK(slave.stats.resync_count == rs);
+  CHECK(slave.stats.resync_late_held == held);
+  CHECK(slave.stats.resync_over_8ms == over8);
+  CHECK(slave.aw_epoch_us == epoch_before);
+
+  /* (2) Same-master sync_addr flip to Peer B with a 150 ms late RX stamp must be held by min-delay filter. */
+  t += 8u * 16384u;
+  CHECK(nw_awdl_proto_build_psf(&peer_b, t, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, t + 150000u, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (t + 150000u) / 1000u) == 0);
+  CHECK(memcmp(slave.election.master_addr, master_mac, 6u) == 0);
+  CHECK(memcmp(slave.election.sync_addr, peer_b_mac, 6u) == 0);
+  CHECK(slave.stats.resync_count == rs);
+  CHECK(slave.stats.resync_late_held == held + 1u);
+  off = clock_pos_us(&slave, t) - clock_pos_us(&master, t);
+  CHECK(off > -2048 && off < 2048);
+
+  /* Switching sync_addr back to master via an election-only update (no 0x04) must NOT replay master's old sync frame. */
+  uint32_t held_after_b = slave.stats.resync_late_held;
+  uint8_t el2_only[3u + 40u];
+  memset(el2_only, 0, sizeof(el2_only));
+  el2_only[0] = NW_AWDL_TLV_ELECTION_V2;
+  el2_only[1] = 40u;
+  memcpy(el2_only + 3u, master_mac, 6u);
+  memcpy(el2_only + 9u, master_mac, 6u);
+  el2_only[3u + 12u] = 102u; /* master_counter = 102 beats Peer B's 101 */
+  el2_only[3u + 20u] = (uint8_t)(500u & 0xffu);
+  el2_only[3u + 21u] = (uint8_t)(500u >> 8);
+  el2_only[3u + 24u] = (uint8_t)(500u & 0xffu);
+  el2_only[3u + 25u] = (uint8_t)(500u >> 8);
+  aux_p.tlv_payload = el2_only;
+  aux_p.tlv_len = sizeof(el2_only);
+  CHECK(nw_awdl_build_action_frame(&aux_p, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, t + 160000u, &meta) == NW_MGMT_RX_AWDL_MIF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (t + 160000u) / 1000u) == 0);
+  CHECK(memcmp(slave.election.sync_addr, master_mac, 6u) == 0);
+  CHECK(slave.stats.resync_count == rs);
+  CHECK(slave.stats.resync_late_held == held_after_b);
+
+  /* (3) Bogus phy_tx - target_tx > 8192 us (70610 us / 99920 us) must clamp delay_us to 0, never shift -1 slot. */
+  master.election.master_counter = 102u;
+  t += 8u * 16384u;
+  CHECK(nw_awdl_proto_build_psf(&master, t, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, t + 300u, &meta) == NW_MGMT_RX_AWDL_PSF);
+  meta.phy_tx_time_us = meta.target_tx_time_us + 70610u;
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (t + 300u) / 1000u) == 0);
+  CHECK(slave.stats.resync_count == rs);
+  off = clock_pos_us(&slave, t) - clock_pos_us(&master, t);
+  CHECK(off > -2048 && off < 2048);
+
+  t += 8u * 16384u;
+  CHECK(nw_awdl_proto_build_psf(&master, t, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, t + 300u, &meta) == NW_MGMT_RX_AWDL_PSF);
+  meta.phy_tx_time_us = meta.target_tx_time_us + 99920u;
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (t + 300u) / 1000u) == 0);
+  CHECK(slave.stats.resync_count == rs);
+  CHECK(slave.stats.last_sync_delay_us == 99920u);
+  CHECK(slave.stats.max_sync_delay_us >= 99920u);
+  CHECK(slave.stats.sync_delay_clamped >= 2u);
+  off = clock_pos_us(&slave, t) - clock_pos_us(&master, t);
+  CHECK(off > -2048 && off < 2048);
+
+  /* (4) Single-frame huge negative jump (diff < -16384 us, here -40 ms) is held on frame 1; an intervening
+   *     normal frame resets the gate, while 2 consecutive frames agreeing on a genuine -40 ms jump snap on frame 2. */
+  t += 8u * 16384u;
+  struct nw_awdl_proto glitch = master;
+  glitch.aw_epoch_us -= 40000u; /* 40 ms ahead -> diff ~ -40 ms */
+  CHECK(nw_awdl_proto_build_psf(&glitch, t, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, t + 300u, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (t + 300u) / 1000u) == 0);
+  CHECK(slave.stats.resync_count == rs);
+  off = clock_pos_us(&slave, t) - clock_pos_us(&master, t);
+  CHECK(off > -2048 && off < 2048);
+
+  /* Intervening prompt normal frame resets lag_win_n. */
+  t += 8u * 16384u;
+  CHECK(nw_awdl_proto_build_psf(&master, t, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, t + 300u, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (t + 300u) / 1000u) == 0);
+  CHECK(slave.stats.resync_count == rs);
+
+  /* Genuine master jump of 40 ms: frame 1 held, frame 2 snaps cleanly. */
+  master.aw_epoch_us -= 40000u;
+  t += 8u * 16384u;
+  CHECK(nw_awdl_proto_build_psf(&master, t, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, t + 300u, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (t + 300u) / 1000u) == 0);
+  CHECK(slave.stats.resync_count == rs);
+
+  t += 8u * 16384u;
+  CHECK(nw_awdl_proto_build_psf(&master, t, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, NW_AWDL_SOCIAL_CH_149_MHZ, -40, t + 300u, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, (t + 300u) / 1000u) == 0);
+  CHECK(slave.stats.resync_count == rs + 1u);
+  off = clock_pos_us(&slave, t) - clock_pos_us(&master, t);
+  CHECK(off > -2048 && off < 2048);
+
+  /* (5) Escalation refresh on ongoing TCP payload (TLS AppData / Rapport PAKE) & unicast UDP payload
+   *     (QUIC short header), while 0-payload pure TCP ACK and non-mDNS multicast UDP do NOT escalate. */
+  struct nw_awdl_proto esc;
+  CHECK(nw_awdl_proto_init(&esc, slave_mac, 1000u) == 0);
+  nw_awdl_proto_set_country(&esc, "CN");
+  nw_awdl_proto_set_enabled(&esc, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+
+  /* Pure 0-payload TCP ACK on dynamic Rapport port 54140 -> must NOT escalate. */
+  uint8_t pure_ack[14u + 40u + 20u];
+  memset(pure_ack, 0, sizeof(pure_ack));
+  memcpy(pure_ack + 0u, master_mac, 6u);
+  memcpy(pure_ack + 6u, slave_mac, 6u);
+  pure_ack[12] = 0x86u; pure_ack[13] = 0xddu;
+  pure_ack[14] = 0x60u;
+  pure_ack[14u + 5u] = 20u; /* ip6 payload len = 20 B TCP hdr only */
+  pure_ack[14u + 6u] = 6u;  /* TCP */
+  pure_ack[14u + 40u + 0u] = (uint8_t)(54140u >> 8); pure_ack[14u + 40u + 1u] = (uint8_t)(54140u & 0xffu);
+  pure_ack[14u + 40u + 2u] = (uint8_t)(51234u >> 8); pure_ack[14u + 40u + 3u] = (uint8_t)(51234u & 0xffu);
+  pure_ack[14u + 40u + 12u] = 0x50u; /* data offset = 5 (20 B) */
+  pure_ack[14u + 40u + 13u] = 0x10u; /* ACK only */
+  CHECK(!nw_awdl_proto_note_tx_eth(&esc, pure_ack, sizeof(pure_ack), 5000u));
+  CHECK(!nw_awdl_proto_is_escalated(&esc, 5000u));
+
+  /* TLS Application Data (0x17 0x03 0x03) / PAKE payload on dynamic port 54140 with 32 B TCP header -> MUST escalate. */
+  uint8_t tls_app[14u + 40u + 32u + 40u];
+  memset(tls_app, 0, sizeof(tls_app));
+  memcpy(tls_app + 0u, master_mac, 6u);
+  memcpy(tls_app + 6u, slave_mac, 6u);
+  tls_app[12] = 0x86u; tls_app[13] = 0xddu;
+  tls_app[14] = 0x60u;
+  tls_app[14u + 5u] = 72u; /* 32 B TCP hdr + 40 B payload */
+  tls_app[14u + 6u] = 6u;  /* TCP */
+  tls_app[14u + 40u + 0u] = (uint8_t)(54140u >> 8); tls_app[14u + 40u + 1u] = (uint8_t)(54140u & 0xffu);
+  tls_app[14u + 40u + 2u] = (uint8_t)(51234u >> 8); tls_app[14u + 40u + 3u] = (uint8_t)(51234u & 0xffu);
+  tls_app[14u + 40u + 12u] = 0x80u; /* data offset = 8 (32 B) */
+  tls_app[14u + 40u + 13u] = 0x18u; /* PSH|ACK */
+  tls_app[14u + 40u + 32u] = 0x17u; tls_app[14u + 40u + 33u] = 0x03u; tls_app[14u + 40u + 34u] = 0x03u;
+  CHECK(nw_awdl_proto_note_tx_eth(&esc, tls_app, sizeof(tls_app), 5100u));
+  CHECK(nw_awdl_proto_is_escalated(&esc, 7099u));
+  CHECK(!nw_awdl_proto_is_escalated(&esc, 7101u));
+
+  /* Unicast UDP QUIC short header (0x43...) -> MUST escalate. */
+  uint8_t quic_short[14u + 40u + 8u + 32u];
+  memset(quic_short, 0, sizeof(quic_short));
+  memcpy(quic_short + 0u, master_mac, 6u);
+  memcpy(quic_short + 6u, slave_mac, 6u);
+  quic_short[12] = 0x86u; quic_short[13] = 0xddu;
+  quic_short[14] = 0x60u;
+  quic_short[14u + 5u] = 40u;
+  quic_short[14u + 6u] = 17u; /* UDP */
+  quic_short[14u + 40u + 0u] = (uint8_t)(54141u >> 8); quic_short[14u + 40u + 1u] = (uint8_t)(54141u & 0xffu);
+  quic_short[14u + 40u + 2u] = (uint8_t)(55555u >> 8); quic_short[14u + 40u + 3u] = (uint8_t)(55555u & 0xffu);
+  quic_short[14u + 40u + 8u] = 0x43u; /* QUIC 1-RTT short header */
+  CHECK(nw_awdl_proto_note_tx_eth(&esc, quic_short, sizeof(quic_short), 8000u));
+  CHECK(nw_awdl_proto_is_escalated(&esc, 9999u));
+  CHECK(!nw_awdl_proto_is_escalated(&esc, 10001u));
+
+  /* Multicast non-mDNS UDP -> must NOT escalate. */
+  uint8_t mcast_udp[14u + 40u + 8u + 16u];
+  memset(mcast_udp, 0, sizeof(mcast_udp));
+  mcast_udp[0] = 0x33u; mcast_udp[1] = 0x33u; mcast_udp[5] = 0x01u;
+  memcpy(mcast_udp + 6u, slave_mac, 6u);
+  mcast_udp[12] = 0x86u; mcast_udp[13] = 0xddu;
+  mcast_udp[14] = 0x60u;
+  mcast_udp[14u + 5u] = 24u;
+  mcast_udp[14u + 6u] = 17u;
+  mcast_udp[14u + 40u + 2u] = 0x12u; mcast_udp[14u + 40u + 3u] = 0x34u;
+  CHECK(!nw_awdl_proto_note_tx_eth(&esc, mcast_udp, sizeof(mcast_udp), 11000u));
+  CHECK(!nw_awdl_proto_is_escalated(&esc, 11000u));
+}
+
 int main(void) {
   test_channel_and_eui64_helpers();
   test_election_tie_breakers_and_rssi_gate();
@@ -1276,6 +1517,7 @@ int main(void) {
   test_clock_min_delay_filter();
   test_mif_arpa_tlv();
   test_peer_ready_on_chan_and_slot8_fallback();
+  test_cd88as_clock_sync_and_transfer_escalation();
   printf("PASS: awdl_proto_test (%d checks)\n", g_checks);
   return 0;
 }

@@ -1021,10 +1021,14 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   nw_mainline_run();
   starts_after_end = hw_roc_starts;
 
-  /* Now simulate high-rate STA streaming on en0 (>= 25 frames/250 ms -> high_throughput=true):
-   * off-channel ROC must enforce 250 ms home-channel gap while unescalated! */
+  /* Light background STA traffic (40 frames/250 ms = 160 pps < 100-frame threshold) must NOT
+   * trip high_throughput, while sustained streaming (>= 100 frames/250 ms = 400 pps) MUST trip
+   * high_throughput and enforce the 250 ms home-channel gap while unescalated! */
   nw_wifi_stats.frames += 40u;
   struct nw_sta_coex_state coex_snap;
+  nw_mainline_p2p_coex_get(&coex_snap);
+  assert(coex_snap.connected && !coex_snap.high_throughput && coex_snap.home_freq_mhz == 5180u);
+  nw_wifi_stats.frames += 80u;
   nw_mainline_p2p_coex_get(&coex_snap);
   assert(coex_snap.connected && coex_snap.high_throughput && coex_snap.home_freq_mhz == 5180u);
   ticks += 160u; /* > 128 ms idle gap, but < 250 ms streaming gap */
@@ -1376,6 +1380,12 @@ static void awdl_cd88am_unicast_gating_regression(struct net_device *dev) {
   }
   assert(hw_roc_running && awdl_rx_filter_state == 1);
   assert(awdl_rx_filter_calls > rxf_before_roc);
+
+  /* Regression (cd88as): 64-frame pairing/TLS burst must enqueue cleanly without -ENOBUFS
+   * (NW_AWDL_TX_RING_SLOTS expanded from 32 -> 128 to absorb multi-connection AirDrop bursts). */
+  for (unsigned k = 0; k < 64u; k++) {
+    assert(nw_wifi_awdl_tx(mc_eth, sizeof(mc_eth)) == 0);
+  }
 
   assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
   nw_mainline_run();

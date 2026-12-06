@@ -24,8 +24,8 @@
 #include "nw_awdl_proto.h"
 #include "nw_awdl_bridge.h"
 
-#define NW_AWDL_DATA_RING_SLOTS       32u
-#define NW_AWDL_TX_RING_SLOTS         32u
+#define NW_AWDL_DATA_RING_SLOTS       64u
+#define NW_AWDL_TX_RING_SLOTS         128u
 #define NW_AWDL_EARLY_TX_SLOTS        8u
 #define NW_AWDL_ACTION_TX_RING_SLOTS  8u
 #define NW_AWDL_SLAVE_MIF_PERIOD_MS   48u
@@ -1259,7 +1259,7 @@ void nw_awdl_bridge_step(void) {
   }
 
   /* 3. Drain captured AWDL Data frames to host awdl0 netif callback. */
-  for (unsigned n = 0; n < 16u; n++) {
+  for (unsigned n = 0; n < 32u; n++) {
     size_t elen = 0;
     void (*rx_cb)(const uint8_t *, size_t) = NULL;
     lx_shared_spin_lock(&g_awdl_lock);
@@ -1304,6 +1304,7 @@ void nw_awdl_bridge_step(void) {
   struct nw_awdl_ua_stats d_ua;
   uint32_t d_roc_avg = 0u, d_txl_avg = 0u;
   uint32_t d_al[5] = {0}, d_al_n = 0u, d_slq[4] = {0}, d_rs_max = 0u, d_rs_o8 = 0u;
+  uint32_t d_dl_last = 0u, d_dl_max = 0u, d_dl_clamp = 0u;
   int32_t d_rs_last = 0;
   memset(&d_ua, 0, sizeof(d_ua));
   void (*state_cb)(const struct nw_wifi_awdl_status *) = NULL;
@@ -1424,7 +1425,11 @@ void nw_awdl_bridge_step(void) {
     d_rs_last = rt->proto.stats.resync_last_diff_us;
     d_rs_max = rt->proto.stats.resync_max_abs_us;
     d_rs_o8 = rt->proto.stats.resync_over_8ms;
+    d_dl_last = rt->proto.stats.last_sync_delay_us;
+    d_dl_max = rt->proto.stats.max_sync_delay_us;
+    d_dl_clamp = rt->proto.stats.sync_delay_clamped;
     rt->proto.stats.resync_max_abs_us = 0u;
+    rt->proto.stats.max_sync_delay_us = 0u;
   }
   lx_shared_spin_unlock(&g_awdl_lock);
 
@@ -1468,10 +1473,11 @@ void nw_awdl_bridge_step(void) {
     lx_log(6, "awdl: ub sf=%u/%u/%02x:%02x:%02x oc=%u/%u/%u/%u sv=%x rc=%x",
            d_ua.rxd_self_retry, d_ua.rxd_self_dup, d_ua.rxd_self_last_sa[0], d_ua.rxd_self_last_sa[1],
            d_ua.rxd_self_last_sa[2], m[36], m[37], m[38], m[39], m[31], m[30]);
-    /* RX slot alignment: frames counted, matches at our slot -2..+2, AW-in-slot quarters; parent drift last/max/>8ms. */
-    lx_log(6, "awdl: al n=%u k=%u/%u/%u/%u/%u q=%u/%u/%u/%u dr=%d/%u/%u",
+    /* RX slot alignment: frames counted, matches at our slot -2..+2, AW-in-slot quarters;
+     * parent drift last/max/>8ms; sync phy_tx-target_tx delay last/max/clamped. */
+    lx_log(6, "awdl: al n=%u k=%u/%u/%u/%u/%u q=%u/%u/%u/%u dr=%d/%u/%u dl=%u/%u/%u",
            d_al_n, d_al[0], d_al[1], d_al[2], d_al[3], d_al[4], d_slq[0], d_slq[1], d_slq[2], d_slq[3],
-           (int)d_rs_last, d_rs_max, d_rs_o8);
+           (int)d_rs_last, d_rs_max, d_rs_o8, d_dl_last, d_dl_max, d_dl_clamp);
   }
   if (rxcfg_reapply) {
     rt->rx_filter_mode = -1;

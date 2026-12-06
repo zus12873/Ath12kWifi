@@ -59,7 +59,7 @@ static struct nw_roc_engine p2p_roc;
 static enum nw_roc_end_reason p2p_preempt_reason;
 #define NW_STA_ACTIVITY_WINDOW_MS 250u
 #define NW_STA_ACTIVITY_HOLD_MS   1000u
-#define NW_STA_ACTIVITY_THRESHOLD 25u
+#define NW_STA_ACTIVITY_THRESHOLD 100u
 static u64 sta_tx_frames;
 static u64 sta_activity_window_ms;
 static u64 sta_activity_sample_frames;
