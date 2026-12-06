@@ -1140,6 +1140,73 @@ static void test_ht_caps_tlv(void) {
   CHECK(find_meta_tlv(frame, &meta, NW_AWDL_TLV_ENH_DATA_RATE_CAPS, &l) == NULL);
 }
 
+static void test_peer_ready_on_chan_and_slot8_fallback(void) {
+  const uint8_t slave_mac[6] = {0x02, 0x50, 0x00, 0x00, 0x00, 0x01};
+  const uint8_t master_mac[6] = {0x02, 0x50, 0x00, 0x00, 0x00, 0x02};
+  const uint8_t mac_peer_mac[6] = {0x02, 0x50, 0x00, 0x00, 0x00, 0x03};
+  const uint8_t mcast[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0xfb};
+  const uint8_t unknown[6] = {0x02, 0x50, 0x00, 0x00, 0x00, 0x99};
+  struct nw_awdl_proto slave, master, lp_mac;
+  CHECK(nw_awdl_proto_init(&slave, slave_mac, 1000u) == 0);
+  CHECK(nw_awdl_proto_init(&master, master_mac, 1000u) == 0);
+  CHECK(nw_awdl_proto_init(&lp_mac, mac_peer_mac, 1000u) == 0);
+  nw_awdl_proto_set_country(&slave, "CN");
+  nw_awdl_proto_set_country(&master, "CN");
+  nw_awdl_proto_set_country(&lp_mac, "CN");
+  nw_awdl_proto_set_enabled(&slave, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  nw_awdl_proto_set_enabled(&master, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  nw_awdl_proto_set_enabled(&lp_mac, true, NW_AWDL_OPER_MODE_AUTO, 1000u);
+  master.election.self_metric = 521u;
+  master.election.master_metric = 521u;
+  /* Master puts ch 149 in slots 0/2/10 and non-social ch 40 in slot 8 (no ch 6 anywhere):
+   * slave must preserve slot 8 = ch 6 so 2.4 GHz-associated Mac peers stay reachable on slot 8. */
+  uint16_t mseq[16];
+  memset(mseq, 0, sizeof(mseq));
+  mseq[0] = 5745u; mseq[2] = 5745u; mseq[10] = 5745u;
+  CHECK(nw_awdl_proto_set_chanseq_mhz(&master, mseq, 16u) == 0);
+  uint8_t frame[NW_AWDL_MAX_FRAME_LEN];
+  size_t flen = 0;
+  CHECK(nw_awdl_proto_build_psf(&master, 1000000ULL, frame, sizeof(frame), &flen) == 0);
+  const uint8_t *cv = NULL;
+  uint16_t cvl = 0;
+  CHECK(find_tlv(frame, flen, NW_AWDL_TLV_CHANSEQ, &cv, &cvl) && cvl >= 38u);
+  ((uint8_t *)cv)[6u + 8u * 2u] = 40u;
+  ((uint8_t *)cv)[6u + 8u * 2u + 1u] = 115u;
+  struct nw_awdl_rx_meta meta;
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, 5745u, -35, 1000000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, 1000u) == 0);
+  CHECK(slave.active_chanseq[8] == 6u);
+  CHECK(slave.idle_chanseq[8] == 6u);
+
+  /* Low-power Mac peer: only slot 2=149, slot 8=6, slot 10=149 (slot 0 = non-social ch 4). */
+  uint16_t lpseq[16];
+  memset(lpseq, 0, sizeof(lpseq));
+  lpseq[2] = 5745u; lpseq[8] = 2437u; lpseq[10] = 5745u;
+  CHECK(nw_awdl_proto_set_chanseq_mhz(&lp_mac, lpseq, 16u) == 0);
+  CHECK(nw_awdl_proto_build_psf(&lp_mac, 1000000ULL, frame, sizeof(frame), &flen) == 0);
+  CHECK(find_tlv(frame, flen, NW_AWDL_TLV_CHANSEQ, &cv, &cvl) && cvl >= 38u);
+  ((uint8_t *)cv)[6u] = 4u;
+  ((uint8_t *)cv)[7u] = 81u;
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, 5745u, -30, 1000000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, frame, flen, 1000u) == 0);
+
+  /* Multicast and unknown peers are always ready. */
+  uint64_t slot0_start = slave.aw_epoch_us - (uint64_t)(slave.aw_base % NW_AWDL_SLOT_AWS) * NW_AWDL_AW_US;
+  uint8_t s0 = nw_awdl_proto_slot_at(&slave, slot0_start);
+  uint64_t delta_to_s0 = (uint64_t)((16u - s0) % 16u) * (uint64_t)NW_AWDL_SLOT_US;
+  uint64_t t_slot0 = slot0_start + delta_to_s0;
+  uint64_t t_slot2 = t_slot0 + 2ULL * (uint64_t)NW_AWDL_SLOT_US;
+  CHECK(nw_awdl_proto_slot_at(&slave, t_slot0) == 0u);
+  CHECK(nw_awdl_proto_slot_at(&slave, t_slot2) == 2u);
+  CHECK(nw_awdl_proto_peer_ready_on_chan(&slave, mcast, 5745u, t_slot0));
+  CHECK(nw_awdl_proto_peer_ready_on_chan(&slave, unknown, 5745u, t_slot0));
+  /* In slot 0 (Mac on ch 4), Mac is NOT ready on ch 149; in slot 2 (Mac on ch 149), ready with >= 6 ms left,
+   * and NOT ready 2 ms before slot 2 ends (too close to hop boundary). */
+  CHECK(!nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5745u, t_slot0 + 10000ULL));
+  CHECK(nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5745u, t_slot2 + 10000ULL));
+  CHECK(!nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5745u, t_slot2 + NW_AWDL_SLOT_US - 2000ULL));
+}
+
 int main(void) {
   test_channel_and_eui64_helpers();
   test_election_tie_breakers_and_rssi_gate();
@@ -1155,6 +1222,7 @@ int main(void) {
   test_slot_alignment_diagnostics();
   test_clock_min_delay_filter();
   test_mif_arpa_tlv();
+  test_peer_ready_on_chan_and_slot8_fallback();
   printf("PASS: awdl_proto_test (%d checks)\n", g_checks);
   return 0;
 }

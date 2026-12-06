@@ -1011,6 +1011,10 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
     assert(u3.rxd_self == u2.rxd_self + 2u);
     assert(u3.rxd_self_retry == u2.rxd_self_retry + 2u);
     assert(u3.rxd_self_dup == u2.rxd_self_dup + 1u);
+    /* The duplicate Retry frame must be dropped before rx_slots (only original self + group + new-seq self = +3). */
+    struct nw_wifi_awdl_status sst2;
+    nw_wifi_awdl_status_get(&sst2);
+    assert(sst2.rx_data == sst.rx_data + 3u);
     nw_mainline_run(); /* drain the four delivered frames */
   }
   simulate_hw_roc_expire();
@@ -1149,6 +1153,145 @@ static void awdl_cd88n_airdrop_discovery_regression(struct net_device *dev) {
   nw_awdl_bridge_register_rx_filter(NULL, NULL);
   assert(interfaces == interfaces_before && awdl_rx_filter_state == 0 && p2p_roc.state == NW_ROC_IDLE && warn_count == 0);
 }
+
+static void awdl_cd88am_unicast_gating_regression(struct net_device *dev) {
+  (void)dev;
+  unsigned interfaces_before = interfaces;
+  nw_awdl_bridge_register_rx_filter(mock_awdl_rx_filter, NULL);
+  hw_roc_starts = hw_roc_cancels = hw_roc_last_duration = hw_roc_min_duration = 0;
+  hw_roc_running = false; hw_roc_freq = 0;
+  awdl_rx_filter_state = 0;
+  warn_count = 0;
+
+  /* Home channel on 5745 MHz so off-channel STA gap is 0 while testing slot-aware TX gating. */
+  authorized_fixture();
+  lx_shared_spin_lock(&boundary_lock);
+  status.freq_mhz = 5745u;
+  lx_shared_spin_unlock(&boundary_lock);
+  assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, NULL) == 0);
+  nw_mainline_run();
+
+  /* Apple Master active on slots 0, 2, 6, 10, 12 (ch 149). */
+  struct nw_awdl_proto master, lp_mac, lp_far;
+  const u8 master_mac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x10};
+  const u8 lp_mac_addr[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x11};
+  const u8 lp_far_addr[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x12};
+  assert(nw_awdl_proto_init(&master, master_mac, ticks) == 0);
+  assert(nw_awdl_proto_init(&lp_mac, lp_mac_addr, ticks) == 0);
+  assert(nw_awdl_proto_init(&lp_far, lp_far_addr, ticks) == 0);
+  nw_awdl_proto_set_country(&master, "CN");
+  nw_awdl_proto_set_country(&lp_mac, "CN");
+  nw_awdl_proto_set_country(&lp_far, "CN");
+  nw_awdl_proto_set_enabled(&master, true, NW_AWDL_OPER_MODE_AUTO, ticks);
+  nw_awdl_proto_set_enabled(&lp_mac, true, NW_AWDL_OPER_MODE_AUTO, ticks);
+  nw_awdl_proto_set_enabled(&lp_far, true, NW_AWDL_OPER_MODE_AUTO, ticks);
+  master.election.self_metric = 520u;
+  master.election.master_metric = 520u;
+
+  uint16_t mseq[16];
+  memset(mseq, 0, sizeof(mseq));
+  mseq[0] = 5745u; mseq[2] = 5745u; mseq[6] = 5745u; mseq[10] = 5745u; mseq[12] = 5745u;
+  assert(nw_awdl_proto_set_chanseq_mhz(&master, mseq, 16u) == 0);
+
+  uint16_t lpseq[16];
+  memset(lpseq, 0, sizeof(lpseq));
+  lpseq[2] = 5745u; lpseq[10] = 5745u;
+  assert(nw_awdl_proto_set_chanseq_mhz(&lp_mac, lpseq, 16u) == 0);
+  uint16_t farseq[16];
+  memset(farseq, 0, sizeof(farseq));
+  farseq[12] = 5745u;
+  assert(nw_awdl_proto_set_chanseq_mhz(&lp_far, farseq, 16u) == 0);
+
+  u8 psf[NW_AWDL_MAX_FRAME_LEN];
+  size_t psf_len = 0u;
+  uint64_t t0 = ticks;
+  assert(nw_awdl_proto_build_psf(&master, t0 * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
+  assert(nw_awdl_mgmt_rx_hook(psf, psf_len, 5745u, -35, t0 * 1000ULL) == 1);
+
+  /* Clear slot 0 of lp_mac and lp_far ChanSeq TLVs to non-social ch 4 so neither is on ch 149 in slot 0. */
+  assert(nw_awdl_proto_build_psf(&lp_mac, t0 * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
+  struct nw_awdl_rx_meta meta;
+  assert(nw_awdl_classify_rx_frame(psf, psf_len, 5745u, -38, t0 * 1000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
+  for (size_t off = meta.tlv_offset; off + 3u <= meta.tlv_offset + meta.tlv_len; ) {
+    uint8_t t = psf[off];
+    uint16_t l = (uint16_t)(psf[off + 1u] | (psf[off + 2u] << 8));
+    if (t == NW_AWDL_TLV_CHANSEQ && l >= 8u) { psf[off + 3u + 6u] = 4u; psf[off + 3u + 7u] = 81u; }
+    off += 3u + l;
+  }
+  assert(nw_awdl_mgmt_rx_hook(psf, psf_len, 5745u, -38, t0 * 1000ULL) == 1);
+
+  assert(nw_awdl_proto_build_psf(&lp_far, t0 * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
+  assert(nw_awdl_classify_rx_frame(psf, psf_len, 5745u, -40, t0 * 1000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
+  for (size_t off = meta.tlv_offset; off + 3u <= meta.tlv_offset + meta.tlv_len; ) {
+    uint8_t t = psf[off];
+    uint16_t l = (uint16_t)(psf[off + 1u] | (psf[off + 2u] << 8));
+    if (t == NW_AWDL_TLV_CHANSEQ && l >= 8u) { psf[off + 3u + 6u] = 4u; psf[off + 3u + 7u] = 81u; }
+    off += 3u + l;
+  }
+  assert(nw_awdl_mgmt_rx_hook(psf, psf_len, 5745u, -40, t0 * 1000ULL) == 1);
+
+  if (hw_roc_running) simulate_hw_roc_expire();
+  ticks = t0 + 10u; /* inside slot 0 on ch 149 (only master is on ch 149) */
+  nw_mainline_run();
+  nw_mainline_run();
+
+  struct nw_wifi_awdl_status st;
+  nw_wifi_awdl_status_get(&st);
+  assert(st.peer_count == 3u && st.is_master == 0u);
+
+  struct nw_awdl_ua_stats u0, u1, u2, u3;
+  assert(nw_awdl_bridge_ua_stats_get(&u0) == 0);
+
+  /* Queue unicast to lp_mac (slot 2), unicast to lp_far (slot 12), then multicast:
+   * in slot 0, multicast MUST drain immediately while both off-channel unicasts are held
+   * without busy-spinning (next_wait_ms > 0). */
+  u8 uc_eth[74], uc_far_eth[74], mc_eth[74];
+  memset(uc_eth, 0, sizeof(uc_eth));
+  memcpy(uc_eth, lp_mac_addr, 6u); memcpy(uc_eth + 6u, st.self_mac, 6u);
+  uc_eth[12] = 0x86; uc_eth[13] = 0xdd; uc_eth[14] = 0x60; uc_eth[20] = 6u; uc_eth[67] = 0x02u; /* TCP SYN -> escalate */
+  memcpy(uc_far_eth, uc_eth, sizeof(uc_far_eth));
+  memcpy(uc_far_eth, lp_far_addr, 6u);
+  memset(mc_eth, 0, sizeof(mc_eth));
+  mc_eth[0] = 0x33; mc_eth[1] = 0x33; mc_eth[5] = 0xfb;
+  memcpy(mc_eth + 6u, st.self_mac, 6u);
+  mc_eth[12] = 0x86; mc_eth[13] = 0xdd; mc_eth[14] = 0x60;
+  assert(nw_wifi_awdl_tx(uc_eth, sizeof(uc_eth)) == 0);
+  assert(nw_wifi_awdl_tx(uc_far_eth, sizeof(uc_far_eth)) == 0);
+  assert(nw_wifi_awdl_tx(mc_eth, sizeof(mc_eth)) == 0);
+
+  nw_mainline_run();
+  nw_mainline_run();
+  assert(nw_awdl_bridge_ua_stats_get(&u1) == 0);
+  assert(u1.txd_group == u0.txd_group + 1u);
+  assert(u1.txd_uc == u0.txd_uc);
+  assert(nw_awdl_bridge_next_wait_ms(100u) > 0u);
+
+  /* Advance to slot 2 (t0 + 140 ms): lp_mac is now on ch 149 -> drains on-channel!
+   * lp_far is still off-channel (slot 12) and age is 130 ms < 320 ms -> stays held! */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  ticks = t0 + 140u;
+  nw_mainline_run();
+  nw_mainline_run();
+  assert(nw_awdl_bridge_ua_stats_get(&u2) == 0);
+  assert(u2.txd_uc == u0.txd_uc + 1u);
+  assert(u2.txd_uc_peer_on == u0.txd_uc_peer_on + 1u);
+  assert(nw_awdl_bridge_next_wait_ms(100u) > 0u);
+
+  /* Advance to slot 6 (t0 + 400 ms, age 390 ms >= 320 ms hold cap): lp_far drains via fallback. */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  ticks = t0 + 400u;
+  nw_mainline_run();
+  nw_mainline_run();
+  assert(nw_awdl_bridge_ua_stats_get(&u3) == 0);
+  assert(u3.txd_uc == u0.txd_uc + 2u);
+
+  assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
+  nw_mainline_run();
+  nw_wifi_disconnect();
+  nw_mainline_run();
+  nw_awdl_bridge_register_rx_filter(NULL, NULL);
+  assert(interfaces == interfaces_before && awdl_rx_filter_state == 0 && p2p_roc.state == NW_ROC_IDLE && warn_count == 0);
+}
 int main(void) {
   lx_plat = &platform; lx_root_init();
   fail_allocation = true; assert(nw_mainline_init() == -ENOMEM); nw_mainline_shutdown();
@@ -1209,6 +1352,7 @@ int main(void) {
   awdl_live_bridge_bugs_bcd_regression(dev);
   awdl_cd88l_fixes_regression(dev);
   awdl_cd88n_airdrop_discovery_regression(dev);
+  awdl_cd88am_unicast_gating_regression(dev);
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
   lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }

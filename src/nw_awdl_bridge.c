@@ -41,8 +41,18 @@
 #define NW_AWDL_STA_STREAM_ROC_GAP_MS 250u
 #define NW_AWDL_STA_ESCALATED_GAP_MS  32u
 #define NW_AWDL_DIAG_INTERVAL_MS      30000u
+#define NW_AWDL_UC_HOLD_MAX_MS        320u
+#define NW_AWDL_RX_DEDUP_SLOTS        16u
+
+struct nw_awdl_rx_dedup {
+  uint8_t sa[6];
+  uint16_t sc;
+  uint8_t tid;
+  uint8_t valid;
+};
 
 struct nw_awdl_eth_slot {
+  uint64_t queued_ms;
   uint16_t len;
   uint8_t frame[NW_AWDL_MAX_ETH_FRAME];
 };
@@ -85,6 +95,7 @@ struct nw_awdl_runtime {
   /* peers_added + peers_expired at the last state_changed: a peer replaced by another leaves peer_count unchanged. */
   uint32_t last_peer_events;
   uint32_t last_slot_freq;
+  uint8_t last_mif_slot;
   uint32_t tx_err_logged;
   uint64_t last_offchan_roc_end_ms;
   uint64_t offchan_gap_until_ms;
@@ -97,9 +108,8 @@ struct nw_awdl_runtime {
   uint32_t tx_compl_ok, tx_compl_err, tx_compl_last_status;
   uint32_t mon_ppdu, mon_mpdu;
   struct nw_awdl_ua_stats ua;
-  uint8_t ua_self_sa[6];      /* SA and sequence control of the last self-addressed data frame (dup check) */
-  uint16_t ua_self_sc;
-  uint8_t ua_self_seen;
+  struct nw_awdl_rx_dedup rx_dedup[NW_AWDL_RX_DEDUP_SLOTS];
+  uint8_t rx_dedup_next;
   uint32_t ua_last_roc_n, ua_last_roc_sum, ua_last_txl_n, ua_last_txl_sum;
   /* Submit times (us) of frames awaiting their WMI completion, oldest first; the oldest is dropped when full. */
   uint64_t txq_us[16];
@@ -839,20 +849,42 @@ int nw_awdl_data_rx_hook(const uint8_t *frame, size_t len,
     lx_shared_spin_unlock(&g_awdl_lock);
     return 0;
   }
+  bool drop_dup = false;
   if (memcmp(frame + 10u, rt->proto.self_mac, 6u) != 0) {
     if ((frame[4] & 0x01u) != 0u) rt->ua.rxd_group++;
     else if (memcmp(frame + 4u, rt->proto.self_mac, 6u) == 0) {
       /* A sender that gets no ACK retransmits with the Retry bit set and the same sequence number. */
       uint16_t sc = (uint16_t)(frame[22] | (frame[23] << 8));
+      uint8_t tid = ((frame[0] & 0x80u) != 0u && len >= 26u) ? (uint8_t)(frame[24] & 0x0fu) : 0x10u;
+      bool retry = (frame[1] & 0x08u) != 0u;
       rt->ua.rxd_self++;
-      if ((frame[1] & 0x08u) != 0u) rt->ua.rxd_self_retry++;
-      if (rt->ua_self_seen && rt->ua_self_sc == sc && memcmp(rt->ua_self_sa, frame + 10u, 6u) == 0)
+      if (retry) rt->ua.rxd_self_retry++;
+      int slot_idx = -1;
+      for (unsigned i = 0; i < NW_AWDL_RX_DEDUP_SLOTS; i++) {
+        if (rt->rx_dedup[i].valid && rt->rx_dedup[i].tid == tid &&
+            memcmp(rt->rx_dedup[i].sa, frame + 10u, 6u) == 0) {
+          slot_idx = (int)i;
+          break;
+        }
+      }
+      if (slot_idx >= 0 && rt->rx_dedup[slot_idx].sc == sc) {
         rt->ua.rxd_self_dup++;
-      memcpy(rt->ua_self_sa, frame + 10u, 6u);
+        if (retry) drop_dup = true;
+      } else {
+        if (slot_idx < 0) {
+          slot_idx = (int)(rt->rx_dedup_next++ % NW_AWDL_RX_DEDUP_SLOTS);
+          memcpy(rt->rx_dedup[slot_idx].sa, frame + 10u, 6u);
+          rt->rx_dedup[slot_idx].tid = tid;
+          rt->rx_dedup[slot_idx].valid = 1u;
+        }
+        rt->rx_dedup[slot_idx].sc = sc;
+      }
       memcpy(rt->ua.rxd_self_last_sa, frame + 10u, 3u);
-      rt->ua_self_sc = sc;
-      rt->ua_self_seen = 1u;
     } else rt->ua.rxd_other++;
+  }
+  if (drop_dup) {
+    lx_shared_spin_unlock(&g_awdl_lock);
+    return 1;
   }
   /* Ignore self-echoed frames (SA == self_mac) and third-party unicast frames
    * (DA must be multicast/broadcast or our own awdl0 LAA MAC). */
@@ -973,6 +1005,7 @@ static void awdl_apply_config_if_needed(void) {
     rt->p2p_vdev_id = NW_P2P_VDEV_INVALID;
     rt->last_diag_log_ms = now_ms;
     nw_awdl_proto_init(&rt->proto, mac, now_ms);
+    rt->last_mif_slot = 0xffu;
     /* Prefer real Apple peers (metric >= 60) as AWDL Master so they anchor TSF
      * and regional channel sequences while software-ROC stays cleanly synced. */
     rt->proto.election.self_metric = NW_AWDL_BRIDGE_SELF_METRIC;
@@ -1032,6 +1065,7 @@ static void awdl_apply_config_if_needed(void) {
     for (uint8_t i = 0u; i < staged_cnt && rt->tx_count < NW_AWDL_TX_RING_SLOTS; i++) {
       (void)nw_awdl_proto_note_tx_eth(&rt->proto, staged_tx[i].frame, staged_tx[i].len, now_ms);
       rt->tx_slots[rt->tx_tail] = staged_tx[i];
+      rt->tx_slots[rt->tx_tail].queued_ms = now_ms;
       rt->tx_tail = (rt->tx_tail + 1u) % NW_AWDL_TX_RING_SLOTS;
       rt->tx_count++;
       rt->tx_kick = true;
@@ -1134,6 +1168,17 @@ static void awdl_log_tlv_list(const char *tag, const uint8_t *frame, size_t flen
       pos += 3u + l;
     }
   }
+}
+
+static bool awdl_tx_slot_ready_locked(const struct nw_awdl_runtime *rt,
+                                      const struct nw_awdl_eth_slot *slot,
+                                      uint32_t target_freq,
+                                      uint64_t now_ms, uint64_t now_us) {
+  if (slot->len < 14u) return true;
+  if ((slot->frame[0] & 0x01u) != 0u) return true;
+  if (now_ms >= slot->queued_ms && (now_ms - slot->queued_ms) >= NW_AWDL_UC_HOLD_MAX_MS)
+    return true;
+  return nw_awdl_proto_peer_ready_on_chan(&rt->proto, slot->frame, target_freq, now_us);
 }
 
 void nw_awdl_bridge_step(void) {
@@ -1268,6 +1313,7 @@ void nw_awdl_bridge_step(void) {
   }
   has_tx_data = rt->tx_count > 0u;
 
+  uint8_t cur_slot = nw_awdl_proto_slot_at(&rt->proto, now_ms * 1000ULL);
   bool is_master = nw_awdl_proto_is_master(&rt->proto);
   if (slot_freq != 0 && rt->proto.enabled && rt->proto.sync_enabled) {
     if (rt->proto.last_psf_ms == 0 ||
@@ -1276,7 +1322,9 @@ void nw_awdl_bridge_step(void) {
     }
     uint32_t mif_period = (is_master || escalated) ? NW_AWDL_MIF_PERIOD_MS : NW_AWDL_SLAVE_MIF_PERIOD_MS;
     if (rt->proto.last_mif_ms == 0 ||
-        now_ms - rt->proto.last_mif_ms >= mif_period) {
+        now_ms - rt->proto.last_mif_ms >= mif_period ||
+        (peer_count > 0u && cur_slot != rt->last_mif_slot &&
+         now_ms - rt->proto.last_mif_ms >= NW_AWDL_MIF_PERIOD_MS)) {
       send_mif = true;
     }
   }
@@ -1605,7 +1653,11 @@ void nw_awdl_bridge_step(void) {
               else
                 lx_log(6, "awdl: tx frame class %d len %u", (int)tc, (unsigned)alen);
             }
-            (void)awdl_hw_tx_raw_dot11(rt, target_freq, rt->action_scratch, alen);
+            if (awdl_hw_tx_raw_dot11(rt, target_freq, rt->action_scratch, alen) == 0) {
+              lx_shared_spin_lock(&g_awdl_lock);
+              rt->last_mif_slot = nw_awdl_proto_slot_at(&rt->proto, tx_now_us);
+              lx_shared_spin_unlock(&g_awdl_lock);
+            }
           }
         }
       }
@@ -1640,21 +1692,41 @@ void nw_awdl_bridge_step(void) {
       /* Drain bounded outgoing AWDL Data queue (encap -> raw 802.11 TX). */
       if (slot_freq != 0u && target_freq == slot_freq) {
         for (unsigned n = 0; n < 8u; n++) {
-          if (!awdl_hw_roc_has_tx_margin(rt, target_freq, lx_now_ms())) break;
+          uint64_t step_ms = lx_now_ms();
+          uint64_t step_us = lx_now_ns() / 1000ULL;
+          if (!awdl_hw_roc_has_tx_margin(rt, target_freq, step_ms)) break;
           size_t elen = 0, dlen = 0;
           int erc = -ENOENT;
           bool d_uc = false, d_on = false;
           lx_shared_spin_lock(&g_awdl_lock);
-          if (rt->tx_count > 0) {
-            struct nw_awdl_eth_slot *slot = &rt->tx_slots[rt->tx_head];
+          uint32_t pick = rt->tx_count;
+          for (uint32_t i = 0; i < rt->tx_count; i++) {
+            uint32_t idx = (rt->tx_head + i) % NW_AWDL_TX_RING_SLOTS;
+            if (awdl_tx_slot_ready_locked(rt, &rt->tx_slots[idx], target_freq, step_ms, step_us)) {
+              pick = i;
+              break;
+            }
+          }
+          if (pick < rt->tx_count) {
+            uint32_t pidx = (rt->tx_head + pick) % NW_AWDL_TX_RING_SLOTS;
+            struct nw_awdl_eth_slot *slot = &rt->tx_slots[pidx];
             elen = slot->len;
             erc = nw_awdl_data_encap(&rt->proto, slot->frame, elen,
                                      rt->dot11_scratch, sizeof(rt->dot11_scratch), &dlen);
-            rt->tx_head = (rt->tx_head + 1u) % NW_AWDL_TX_RING_SLOTS;
+            if (pick == 0u) {
+              rt->tx_head = (rt->tx_head + 1u) % NW_AWDL_TX_RING_SLOTS;
+            } else {
+              for (uint32_t i = pick; i + 1u < rt->tx_count; i++) {
+                uint32_t dst = (rt->tx_head + i) % NW_AWDL_TX_RING_SLOTS;
+                uint32_t src = (rt->tx_head + i + 1u) % NW_AWDL_TX_RING_SLOTS;
+                rt->tx_slots[dst] = rt->tx_slots[src];
+              }
+              rt->tx_tail = (rt->tx_tail + NW_AWDL_TX_RING_SLOTS - 1u) % NW_AWDL_TX_RING_SLOTS;
+            }
             rt->tx_count--;
             if (erc == 0 && dlen >= NW_IEEE80211_HDR_LEN) {
               d_uc = (rt->dot11_scratch[4] & 0x01u) == 0u;
-              d_on = d_uc && nw_awdl_proto_peer_chan_at(&rt->proto, rt->dot11_scratch + 4u, tx_now_us) ==
+              d_on = d_uc && nw_awdl_proto_peer_chan_at(&rt->proto, rt->dot11_scratch + 4u, step_us) ==
                                  nw_awdl_freq_to_chan(target_freq);
             }
           }
@@ -1675,11 +1747,22 @@ void nw_awdl_bridge_step(void) {
       /* Re-arm immediate wakeup only when we made forward progress and still have
        * drainable frames with remaining TX margin on the active ROC. */
       if (transmitted_any && awdl_hw_roc_has_tx_margin(rt, target_freq, lx_now_ms())) {
+        uint64_t rearm_ms = lx_now_ms();
+        uint64_t rearm_us = lx_now_ns() / 1000ULL;
         lx_shared_spin_lock(&g_awdl_lock);
         bool more_af = rt->af_tx_count > 0u &&
                        (rt->af_tx_slots[rt->af_tx_head].freq_mhz == 0u ||
                         rt->af_tx_slots[rt->af_tx_head].freq_mhz == target_freq);
-        bool more_data = (slot_freq != 0u && target_freq == slot_freq && rt->tx_count > 0u);
+        bool more_data = false;
+        if (slot_freq != 0u && target_freq == slot_freq) {
+          for (uint32_t i = 0; i < rt->tx_count; i++) {
+            uint32_t idx = (rt->tx_head + i) % NW_AWDL_TX_RING_SLOTS;
+            if (awdl_tx_slot_ready_locked(rt, &rt->tx_slots[idx], target_freq, rearm_ms, rearm_us)) {
+              more_data = true;
+              break;
+            }
+          }
+        }
         if (more_af || more_data) rt->tx_kick = true;
         lx_shared_spin_unlock(&g_awdl_lock);
       }
@@ -1792,6 +1875,7 @@ int nw_wifi_awdl_tx(const uint8_t *eth, size_t len) {
       }
       if (g_awdl_cfg.early_tx && g_awdl_cfg.early_tx_count < NW_AWDL_EARLY_TX_SLOTS) {
         struct nw_awdl_eth_slot *slot = &g_awdl_cfg.early_tx[g_awdl_cfg.early_tx_count++];
+        slot->queued_ms = lx_now_ms();
         slot->len = (uint16_t)len;
         memcpy(slot->frame, eth, len);
         g_awdl_cfg.dirty = true;
@@ -1812,8 +1896,10 @@ int nw_wifi_awdl_tx(const uint8_t *eth, size_t len) {
     if (prealloc) kfree(prealloc);
     return -ENOBUFS;
   }
-  (void)nw_awdl_proto_note_tx_eth(&rt->proto, eth, len, lx_now_ms());
+  uint64_t tx_enq_ms = lx_now_ms();
+  (void)nw_awdl_proto_note_tx_eth(&rt->proto, eth, len, tx_enq_ms);
   struct nw_awdl_eth_slot *slot = &rt->tx_slots[rt->tx_tail];
+  slot->queued_ms = tx_enq_ms;
   slot->len = (uint16_t)len;
   memcpy(slot->frame, eth, len);
   rt->tx_tail = (rt->tx_tail + 1u) % NW_AWDL_TX_RING_SLOTS;

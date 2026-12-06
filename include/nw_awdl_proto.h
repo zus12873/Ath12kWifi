@@ -268,6 +268,11 @@ uint32_t nw_awdl_proto_consecutive_slot_dwell_ms(const struct nw_awdl_proto *pro
 uint32_t nw_awdl_proto_slot_offset_us(const struct nw_awdl_proto *proto, uint64_t now_us);
 /* Channel (IEEE number) the peer's own sequence puts in our slot at now_us; 0 when unknown or off. */
 uint8_t nw_awdl_proto_peer_chan_at(const struct nw_awdl_proto *proto, const uint8_t mac[6], uint64_t now_us);
+/* True when a frame to da can be sent on freq_mhz at now_us: multicast, unknown peer, or peers without
+ * any shared slot in our schedule are always ready; otherwise requires peer->chanseq to stay on freq_mhz
+ * for at least 6 ms from now_us so unicast TX does not fire across a peer channel-hop boundary. */
+bool nw_awdl_proto_peer_ready_on_chan(const struct nw_awdl_proto *proto, const uint8_t da[6],
+                                      uint32_t freq_mhz, uint64_t now_us);
 bool nw_awdl_proto_ch6_active(const struct nw_awdl_proto *proto, uint64_t now_ms);
 
 /* Inspect outgoing Ethernet/IPv6 frame; escalates to 5 GHz data slots on TCP SYN,

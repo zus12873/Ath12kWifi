@@ -508,6 +508,33 @@ uint8_t nw_awdl_proto_peer_chan_at(const struct nw_awdl_proto *proto, const uint
   return 0u;
 }
 
+bool nw_awdl_proto_peer_ready_on_chan(const struct nw_awdl_proto *proto, const uint8_t da[6],
+                                      uint32_t freq_mhz, uint64_t now_us) {
+  if (!proto || !da || (da[0] & 0x01u) != 0u) return true;
+  uint8_t ch = nw_awdl_freq_to_chan(freq_mhz);
+  if (ch == 0u) return false;
+  const struct nw_awdl_peer *peer = NULL;
+  for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
+    if (proto->peers[i].in_use && memcmp(proto->peers[i].mac, da, 6u) == 0) {
+      peer = &proto->peers[i];
+      break;
+    }
+  }
+  if (!peer || !peer->has_chanseq) return true;
+  bool has_common = false;
+  for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+    uint8_t pch = peer->chanseq[i];
+    if (pch != 0u && (pch == proto->active_chanseq[i] || pch == proto->idle_chanseq[i])) {
+      has_common = true;
+      break;
+    }
+  }
+  if (!has_common) return true;
+  uint8_t s_now = nw_awdl_proto_slot_at(proto, now_us);
+  uint8_t s_end = nw_awdl_proto_slot_at(proto, now_us + 6000ULL);
+  return peer->chanseq[s_now] == ch && peer->chanseq[s_end] == ch;
+}
+
 /* Which of our slots (current one +-2) the sender's own sequence puts on the channel this frame arrived on. */
 static void note_rx_alignment(struct nw_awdl_proto *proto, const struct nw_awdl_peer *peer,
                               const struct nw_awdl_rx_meta *meta) {
@@ -925,6 +952,19 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
           active_used++;
         }
       }
+      /* Preserve social ch 6 in slot 8 when the Master dropped it (e.g. iPhone SDB put
+       * non-social ch 40 in slot 8): 2.4 GHz-associated Macs keep ch 6 in slot 8. */
+      bool has_ch6_master = false;
+      for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
+        if (adopted_active[i] == 6u) {
+          has_ch6_master = true;
+          break;
+        }
+      }
+      if (!has_ch6_master && adopted_active[8] == 0u && active_used < 12u) {
+        adopted_active[8] = 6u;
+        active_used++;
+      }
       /* First pass for idle: sample spaced quarter-superframe slots (0, 4, 8, 12). */
       for (size_t q = 0; q < NW_AWDL_CHANSEQ_LEN && idle_used < 4u; q += 4u) {
         uint8_t ch = best_peer->chanseq[q];
@@ -936,6 +976,10 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
           adopted_idle[0] = slot0_fill;
           idle_used++;
         }
+      }
+      if (!has_ch6_master && adopted_idle[8] == 0u && idle_used < 4u) {
+        adopted_idle[8] = 6u;
+        idle_used++;
       }
       /* Second pass: capture Apple Low-Power social slots (e.g., slots 2 & 10)
        * or any remaining social channel slots up to 4. */
