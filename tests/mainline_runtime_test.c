@@ -924,7 +924,7 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   /* Bug 5 + cd88m Bug 3D: STA-throughput off-channel ROC home-channel return gap!
    * STA is connected on 5180 MHz, AWDL runs off-channel on 5220 MHz.
    * With peer_count == 0 and unescalated, idle discovery enforces 192 ms gap and 56 ms dwell;
-   * once escalated or peer_count > 0, gap drops to 32 ms / 128 ms respectively. */
+   * once escalated or peer_count > 0, gap drops to 32 ms / 56 ms respectively. */
   if (hw_roc_running) simulate_hw_roc_expire();
   nw_mainline_run();
   assert(p2p_roc.state == NW_ROC_IDLE);
@@ -1137,6 +1137,51 @@ static void awdl_cd88n_airdrop_discovery_regression(struct net_device *dev) {
   }
   nw_wifi_awdl_status_get(&st);
   assert(st.tx_mif > mif_before);
+
+  /* cd88aq regression: with peer_count > 0 (unescalated, en0 on ch 44 != 149/6),
+   * CN canonical chanseq [0:149, 2:149, 8:6, 10:149] has a 65.5 ms home gap between
+   * slot 0->2 and slot 8->10. NW_AWDL_STA_ROC_MIN_GAP_MS (56 ms) must let ALL 3
+   * ch 149 slots AND slot 8 (ch 6) fire within one 1.05 s superframe so peers never
+   * hit 2.5 s NDP Action-frame timeout, while still enforcing >= 56 ms home return. */
+  {
+    /* Refresh peer PSF so peer stays alive during the 1.05 s superframe check. */
+    assert(nw_awdl_proto_build_psf(&apple_peer, ticks * 1000ULL, peer_psf, sizeof(peer_psf), &peer_psf_len) == 0);
+    peer_psf[0] = 0xe0u;
+    assert(nw_awdl_mgmt_rx_hook(peer_psf, peer_psf_len, 5745u, -45, ticks * 1000ULL) == 1);
+    if (hw_roc_running) simulate_hw_roc_expire();
+    nw_mainline_run();
+    unsigned peer_rocs_149 = 0u, peer_rocs_6 = 0u;
+    unsigned roc_age_steps = 0u;
+    for (unsigned s = 0u; s < 68u; s++) {
+      ticks += 16u;
+      if (hw_roc_running) {
+        roc_age_steps++;
+        if (roc_age_steps >= 4u) {
+          simulate_hw_roc_expire();
+          roc_age_steps = 0u;
+        }
+      }
+      unsigned prev_starts = hw_roc_starts;
+      nw_mainline_run();
+      if (hw_roc_starts > prev_starts) {
+        roc_age_steps = 0u;
+        if (hw_roc_freq == 5745u) peer_rocs_149++;
+        else if (hw_roc_freq == 2437u) peer_rocs_6++;
+      }
+    }
+    assert(peer_rocs_149 >= 3u && peer_rocs_6 >= 1u);
+    /* Still enforces >= 56 ms home-channel return when an off-channel ROC ends early mid-slot. */
+    while (!hw_roc_running) {
+      ticks += 16u;
+      nw_mainline_run();
+    }
+    simulate_hw_roc_expire();
+    nw_mainline_run();
+    unsigned starts_guard = hw_roc_starts;
+    ticks += 32u;
+    nw_mainline_run();
+    assert(hw_roc_starts == starts_guard && p2p_roc.state == NW_ROC_IDLE);
+  }
 
   /* Peer expiry (5 s) drops RXDMA filter back 2 -> 1 cleanly. */
   ticks += 5500u;

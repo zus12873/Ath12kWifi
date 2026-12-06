@@ -34,9 +34,12 @@
 #define NW_AWDL_IDLE_DISCOVERY_DWELL  56u
 #define NW_AWDL_TX_MIN_REMAIN_MS      20u
 #define NW_AWDL_ROC_SW_GRACE_MS       150u
-/* Home-channel time between two AWDL ROCs while en0 is associated: at most about a third of the radio goes to
- * AWDL with 64 TU slot ROCs, so the AP keeps the STA (escalated transfers still use the 32 ms gap). */
-#define NW_AWDL_STA_ROC_MIN_GAP_MS    128u
+/* Home-channel time between two AWDL ROCs while en0 is associated:
+ * 56 ms (< 1 slot = 65.5 ms) lets canonical CN/global 1-slot-apart discovery windows
+ * (slot 0->2 and slot 8->10) all fire while still forcing a home-channel return between
+ * back-to-back off-channel slots (~75% STA airtime on 4-slot idle chanseq; high-throughput
+ * STA streaming still enforces 250 ms and idle discovery with 0 peers enforces 192 ms). */
+#define NW_AWDL_STA_ROC_MIN_GAP_MS    56u
 #define NW_AWDL_STA_IDLE_ROC_GAP_MS   192u
 #define NW_AWDL_STA_STREAM_ROC_GAP_MS 250u
 #define NW_AWDL_STA_ESCALATED_GAP_MS  32u
