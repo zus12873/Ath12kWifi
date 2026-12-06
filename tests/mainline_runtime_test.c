@@ -26,6 +26,7 @@ static bool mock_roc_defer_ready;
 static unsigned tx_frames, wake_tx_calls;
 static u8 last_tx_frame[NW_AWDL_MAX_FRAME_LEN];
 static size_t last_tx_len;
+static u8 last_p2p_vif_addr[6];
 static unsigned tx_action_frames;
 static int awdl_rx_filter_state;
 static unsigned awdl_rx_filter_calls;
@@ -85,6 +86,8 @@ static int start(struct ieee80211_hw *hw) { assert(hw == expected_hw); starts++;
 static void stop(struct ieee80211_hw *hw, bool suspend) { (void)suspend; assert(hw == expected_hw); stops++; }
 static int add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif) {
   assert(hw == expected_hw && (vif->type == NL80211_IFTYPE_STATION || vif->type == NL80211_IFTYPE_P2P_DEVICE));
+  if (vif->type == NL80211_IFTYPE_P2P_DEVICE)
+    memcpy(last_p2p_vif_addr, vif->addr, sizeof(last_p2p_vif_addr));
   interfaces++; return 0;
 }
 static void remove_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif) { (void)hw; (void)vif; assert(interfaces); interfaces--; }
@@ -752,6 +755,9 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   struct nw_wifi_awdl_status st;
   nw_wifi_awdl_status_get(&st);
   assert(st.enabled == 1u && st.tx_psf >= 1u && st.tx_mif >= 1u);
+  /* The P2P_DEVICE vif passed to the driver must carry awdl0's own MAC (params.macaddr), not perm_addr,
+   * otherwise firmware creates the scan vdev with en0's MAC and RXPCU never ACKs frames to awdl0. */
+  assert(memcmp(last_p2p_vif_addr, st.self_mac, 6u) == 0);
   /* Verify last transmitted PSF/MIF carries 0x12 ChanSeq, 0x06 ServiceParams (9 B), AND 0x02 ServiceResponse! */
   u16 tlv_len = 0;
   assert(raw_frame_has_tlv(last_tx_frame, last_tx_len, NW_AWDL_TLV_CHANSEQ, &tlv_len) && tlv_len == 38u);

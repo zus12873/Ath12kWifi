@@ -17,8 +17,12 @@ source = root / "deps/linux"
 source_tree = "net/mac80211" if args.subsystem == "mac80211" else "net/wireless"
 output = root / "out" / args.subsystem
 output.mkdir(parents=True, exist_ok=True)
-# Generated patched copies: AWDL sends data frames from the P2P device, which has no associated station.
-patches = {"tx.c": "tools/patches/mac80211-awdl-p2p-device-data.patch"} if args.subsystem == "mac80211" else {}
+# Generated patched copies: AWDL sends data frames from the P2P device (no associated station) and needs
+# the P2P device vif to carry awdl0's own MAC address so firmware ACKs unicast frames addressed to awdl0.
+patches = {
+    "iface.c": "tools/patches/mac80211-awdl-p2p-device-macaddr.patch",
+    "tx.c": "tools/patches/mac80211-awdl-p2p-device-data.patch",
+} if args.subsystem == "mac80211" else {}
 paths = sorted((source / source_tree).glob("*.[ch]"))
 trace_names = set()
 patched = []

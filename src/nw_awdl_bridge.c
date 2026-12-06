@@ -322,7 +322,10 @@ static int awdl_hw_ensure_p2p_device(struct nw_awdl_runtime *rt) {
     rt->p2p_wdev->is_running = true;
     rdev->opencount++;
     rt->p2p_started = true;
-    lx_log(6, "awdl: P2P_DEVICE started (vdev_slot=%u)", (unsigned)rt->p2p_vdev_id);
+    lx_log(6, "awdl: p2p up slot=%u mac=%02x:%02x:%02x:%02x:%02x:%02x",
+           (unsigned)rt->p2p_vdev_id,
+           rt->p2p_wdev->address[0], rt->p2p_wdev->address[1], rt->p2p_wdev->address[2],
+           rt->p2p_wdev->address[3], rt->p2p_wdev->address[4], rt->p2p_wdev->address[5]);
   }
   wiphy_unlock(&rdev->wiphy);
   rtnl_unlock();
