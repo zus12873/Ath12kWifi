@@ -110,6 +110,21 @@ static bool is_country_us_ca(const char cc[2]) {
   return (cc[0] == 'U' && cc[1] == 'S') || (cc[0] == 'C' && cc[1] == 'A');
 }
 
+static uint8_t country_primary_5g_channel(const struct nw_awdl_proto *proto) {
+  if (!proto) return 149u;
+  if (is_country_cn(proto->country_code)) return 149u;
+  if (is_country_ch44_primary_only(proto->country_code)) return 44u;
+  if (is_country_us_ca(proto->country_code)) return 44u;
+  return 149u;
+}
+
+static bool is_country_social_channel(const struct nw_awdl_proto *proto, uint8_t ch) {
+  if (ch == 6u) return true;
+  if (proto && is_country_cn(proto->country_code)) return ch == 149u;
+  if (proto && is_country_ch44_primary_only(proto->country_code)) return ch == 44u;
+  return ch == 44u || ch == 149u;
+}
+
 static void reset_default_schedules(struct nw_awdl_proto *proto) {
   memset(proto->idle_chanseq, 0, sizeof(proto->idle_chanseq));
   memset(proto->active_chanseq, 0, sizeof(proto->active_chanseq));
@@ -920,28 +935,28 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
       uint8_t active_used = 0u;
       uint8_t idle_used = 0u;
       uint32_t pref_5g = 0u;
+      uint8_t reg_5g = country_primary_5g_channel(proto);
       /* Slot 0 must never go out empty. macOS 27 IO80211AWDLPeer::updateAwdlChanSeq returns -3 when the first
        * channel of a peer's sequence is 0, and the frame is then dropped as an AWDL AF parse error (reason=1).
-       * A Mac on Wi-Fi puts its infrastructure channel in slot 0 of its low-power sequence (wifip2pd logged
-       * [4 0 149 0 0 0 0 0 6 0 149 0 0 0 0 0] during cd88ad), which the social-only filter below drops, so
-       * slot 0 takes the social channel we actually use instead: the first 5 GHz one, else the first one. */
+       * Apple devices put their Wi-Fi infrastructure channel in their sequence (e.g. ch 4 or ch 44 in CN, where
+       * only ch 6 and ch 149 are AWDL social channels); filter strictly by the country's social channels so
+       * infra(44) never hijacks CN's 5 GHz master channel (CC:149) or starves slots 2/8/10. */
       uint8_t slot0_fill = 0u;
       for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
         uint8_t ch = best_peer->chanseq[i];
         uint32_t freq = ch ? nw_awdl_chan_to_freq(ch) : 0u;
-        if (freq == 0u || !nw_awdl_is_supported_channel(freq) || !nw_awdl_is_social_channel(freq)) continue;
+        if (freq == 0u || !nw_awdl_is_supported_channel(freq) || !is_country_social_channel(proto, ch)) continue;
         if (freq >= 5180u) {
           slot0_fill = ch;
           break;
         }
         if (slot0_fill == 0u) slot0_fill = ch;
       }
+      if (slot0_fill == 0u) slot0_fill = reg_5g;
       for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
         uint8_t ch = best_peer->chanseq[i];
         uint32_t freq = ch ? nw_awdl_chan_to_freq(ch) : 0u;
-        /* Social channels only: a Mac lists its own infrastructure channel in its sequence (e.g. 2.4 GHz ch 4),
-         * and following it would take the radio off en0 for no AWDL gain. */
-        if (freq == 0u || !nw_awdl_is_supported_channel(freq) || !nw_awdl_is_social_channel(freq)) {
+        if (freq == 0u || !nw_awdl_is_supported_channel(freq) || !is_country_social_channel(proto, ch)) {
           if (i != 0u || slot0_fill == 0u) continue;
           ch = slot0_fill;
           freq = nw_awdl_chan_to_freq(ch);
@@ -952,80 +967,91 @@ void nw_awdl_proto_recompute_election(struct nw_awdl_proto *proto, uint64_t now_
           active_used++;
         }
       }
-      /* Preserve social ch 6 (slot 8) and our regulatory 5 GHz master channel (e.g. ch 149 in CN/US)
-       * when the Master dropped them (iPhone SDB ch 40, or a ch 44-associated Master), so local
-       * Macs on [master_ch, ..., 6, master_ch] never lose overlap slots. */
-      uint8_t master_ch = nw_awdl_proto_master_channel(proto);
+      /* Preserve social ch 6 (slot 8) and a valid 5 GHz social channel in Apple's canonical slots (0, 2, 10)
+       * when the Master omitted them (iPhone SDB ch 40, or a CN peer whose slots were all infra ch 44). */
       bool has_ch6_master = false;
-      bool has_mch_master = (master_ch == 0u);
+      bool has_5g_master = false;
       for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
         if (adopted_active[i] == 6u) has_ch6_master = true;
-        if (adopted_active[i] == master_ch) has_mch_master = true;
+        if (adopted_active[i] != 0u && adopted_active[i] != 6u) has_5g_master = true;
       }
-      if (!has_ch6_master) {
-        if (adopted_active[8] == 0u && active_used < 12u) {
-          adopted_active[8] = 6u;
-          active_used++;
-        } else if (adopted_active[8] != 0u && adopted_active[8] != master_ch) {
-          adopted_active[8] = 6u;
-        }
+      if (!has_ch6_master && adopted_active[8] == 0u && active_used < 12u) {
+        adopted_active[8] = 6u;
+        active_used++;
       }
-      if (!has_mch_master) {
-        if (adopted_active[2] == 0u && active_used < 12u) {
-          adopted_active[2] = master_ch;
-          active_used++;
-        } else if (adopted_active[2] != 0u && adopted_active[2] != 6u) {
-          adopted_active[2] = master_ch;
-        }
-        if (pref_5g == 0u) pref_5g = nw_awdl_chan_to_freq(master_ch);
+      if (!has_5g_master && reg_5g != 0u) {
+        if (adopted_active[0] == 0u && active_used < 12u) { adopted_active[0] = reg_5g; active_used++; }
+        if (adopted_active[2] == 0u && active_used < 12u) { adopted_active[2] = reg_5g; active_used++; }
+        if (adopted_active[10] == 0u && active_used < 12u) { adopted_active[10] = reg_5g; active_used++; }
+        if (pref_5g == 0u) pref_5g = nw_awdl_chan_to_freq(reg_5g);
+      } else if (adopted_active[2] == 0u && adopted_active[10] == 0u && reg_5g != 0u && active_used + 2u <= 12u) {
+        /* Master only had non-canonical 5 GHz slots (or slot 0 fallback): ensure canonical slots 2 & 10 overlap. */
+        adopted_active[2] = reg_5g;
+        adopted_active[10] = reg_5g;
+        active_used += 2u;
       }
-      /* First pass for idle: sample spaced quarter-superframe slots (0, 4, 8, 12). */
-      for (size_t q = 0; q < NW_AWDL_CHANSEQ_LEN && idle_used < 4u; q += 4u) {
-        uint8_t ch = best_peer->chanseq[q];
+      /* First pass for idle: prioritize Apple's canonical Low-Power/Discovery social slots (0, 2, 8, 10). */
+      static const uint8_t kCanonicalIdleSlots[4] = {0u, 2u, 8u, 10u};
+      for (size_t k = 0; k < 4u && idle_used < 4u; ++k) {
+        uint8_t s = kCanonicalIdleSlots[k];
+        uint8_t ch = best_peer->chanseq[s];
         uint32_t freq = ch ? nw_awdl_chan_to_freq(ch) : 0u;
-        if (freq != 0u && nw_awdl_is_supported_channel(freq) && nw_awdl_is_social_channel(freq)) {
-          adopted_idle[q] = ch;
+        if (freq != 0u && nw_awdl_is_supported_channel(freq) && is_country_social_channel(proto, ch)) {
+          adopted_idle[s] = ch;
           idle_used++;
-        } else if (q == 0u && slot0_fill != 0u) {
+        } else if (s == 0u && slot0_fill != 0u) {
           adopted_idle[0] = slot0_fill;
           idle_used++;
         }
       }
-      /* Second pass: capture Apple Low-Power social slots (e.g., slots 2 & 10)
-       * or any remaining social channel slots up to 4. */
+      /* Second pass: sample quarter-superframe slots (4, 12) then any remaining social slots up to 4. */
+      static const uint8_t kQuarterFallback[2] = {4u, 12u};
+      for (size_t k = 0; k < 2u && idle_used < 4u; ++k) {
+        uint8_t s = kQuarterFallback[k];
+        if (adopted_idle[s] != 0u) continue;
+        uint8_t ch = best_peer->chanseq[s];
+        uint32_t freq = ch ? nw_awdl_chan_to_freq(ch) : 0u;
+        if (freq != 0u && nw_awdl_is_supported_channel(freq) && is_country_social_channel(proto, ch)) {
+          adopted_idle[s] = ch;
+          idle_used++;
+        }
+      }
       for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN && idle_used < 4u; ++i) {
         if (adopted_idle[i] != 0u) continue;
         uint8_t ch = best_peer->chanseq[i];
         uint32_t freq = ch ? nw_awdl_chan_to_freq(ch) : 0u;
-        if (freq != 0u && nw_awdl_is_supported_channel(freq) && nw_awdl_is_social_channel(freq)) {
+        if (freq != 0u && nw_awdl_is_supported_channel(freq) && is_country_social_channel(proto, ch)) {
           adopted_idle[i] = ch;
           idle_used++;
         }
       }
-      /* Guarantee idle schedule also retains ch 6 (slot 8) and master_ch (slot 2 or 12). */
+      /* Guarantee idle schedule also retains ch 6 (slot 8) and canonical 5 GHz slots (2, 10) when missing. */
       bool idle_has_ch6 = false;
-      bool idle_has_mch = (master_ch == 0u);
+      bool idle_has_5g = false;
       for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; ++i) {
         if (adopted_idle[i] == 6u) idle_has_ch6 = true;
-        if (adopted_idle[i] == master_ch) idle_has_mch = true;
+        if (adopted_idle[i] != 0u && adopted_idle[i] != 6u) idle_has_5g = true;
       }
-      if (!idle_has_ch6) {
-        if (adopted_idle[8] == 0u && idle_used < 4u) {
+      if (!idle_has_ch6 && adopted_idle[8] == 0u) {
+        if (idle_used >= 4u) {
+          for (size_t i = NW_AWDL_CHANSEQ_LEN; i > 0u; --i) {
+            size_t idx = i - 1u;
+            if (idx == 0u || idx == 2u || idx == 8u || idx == 10u) continue;
+            if (adopted_idle[idx] != 0u) {
+              adopted_idle[idx] = 0u;
+              idle_used--;
+              break;
+            }
+          }
+        }
+        if (idle_used < 4u) {
           adopted_idle[8] = 6u;
           idle_used++;
-        } else if (adopted_idle[8] != 0u && adopted_idle[8] != master_ch) {
-          adopted_idle[8] = 6u;
         }
       }
-      if (!idle_has_mch) {
-        if (adopted_idle[2] == 0u && idle_used < 4u) {
-          adopted_idle[2] = master_ch;
-          idle_used++;
-        } else if (adopted_idle[12] != 0u && adopted_idle[12] != 6u) {
-          adopted_idle[12] = master_ch;
-        } else if (adopted_idle[4] != 0u && adopted_idle[4] != 6u) {
-          adopted_idle[4] = master_ch;
-        }
+      if (reg_5g != 0u && (!idle_has_5g || (adopted_idle[2] == 0u && adopted_idle[10] == 0u))) {
+        if (adopted_idle[2] == 0u && idle_used < 4u) { adopted_idle[2] = reg_5g; idle_used++; }
+        if (adopted_idle[10] == 0u && idle_used < 4u) { adopted_idle[10] = reg_5g; idle_used++; }
       }
       if (active_used > 0u) {
         memcpy(proto->active_chanseq, adopted_active, sizeof(adopted_active));

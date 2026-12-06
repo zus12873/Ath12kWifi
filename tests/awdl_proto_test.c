@@ -657,9 +657,9 @@ static void test_26c5035r_tlvs_service_params_and_coexistence(void) {
   CHECK(nw_awdl_classify_rx_frame(peer_frame, peer_flen, 5745u, -45, 1100000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
   CHECK(nw_awdl_proto_ingest_rx(&slave, &meta, peer_frame, peer_flen, 1100u) == 0);
   CHECK(!nw_awdl_proto_is_master(&slave));
-  /* Adopted CN schedule replaces ch 44 with ch 149 and spaces idle slots at 0, 4, 8, 12! */
-  CHECK(slave.idle_chanseq[0] == 6u && slave.idle_chanseq[4] == 149u &&
-        slave.idle_chanseq[8] == 6u && slave.idle_chanseq[12] == 149u);
+  /* Adopted CN schedule replaces ch 44 with ch 149 and prioritizes Apple's canonical social slots 0, 2, 8, 10! */
+  CHECK(slave.idle_chanseq[0] == 6u && slave.idle_chanseq[2] == 149u &&
+        slave.idle_chanseq[8] == 6u && slave.idle_chanseq[10] == 149u);
   CHECK(slave.peers[0].country_code[0] == 'C' && slave.peers[0].country_code[1] == 'N' &&
         slave.peers[0].social_channel_map == 0x0005u);
   /* Inbound TCP SYN from master (SA = master_mac, DA = slave_mac) escalates slave + peer! */
@@ -1207,9 +1207,13 @@ static void test_peer_ready_on_chan_and_slot8_fallback(void) {
   CHECK(!nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5745u, t_slot2 + NW_AWDL_SLOT_US - 7000ULL));
   CHECK(!nw_awdl_proto_peer_ready_on_chan(&slave, mac_peer_mac, 5745u, t_slot2 + NW_AWDL_SLOT_US - 2000ULL));
 
-  /* Regression (cd88ao / 7b): a Master associated on ch 44 advertises ch 44 across all 16 slots
-   * (including q=0,4,8,12). A CN slave MUST still retain both its country master channel (ch 149)
-   * and ch 6 in adopted active & idle schedules so CN Macs ([149, ..., 6, 149]) always overlap. */
+  /* Regression (cd88ap / Root Cause #8): in CN, ch 44 is NOT an AWDL social channel (only ch 6
+   * and ch 149 are). An Apple Master associated on AP ch 44 advertises ch 44 in its infra slots
+   * (either mixed with 149 in slots 2/10, or ch 44 across all 16 slots). Across MULTIPLE frames:
+   *  - CN slave MUST drop ch 44 as an infra channel (never adopt CC:44 or waste ROCs on ch 44);
+   *  - nw_awdl_proto_master_channel() MUST stay 149 (never corrupted to 44 on the 2nd frame);
+   *  - BOTH active and idle schedules MUST overlap Apple CN Macs on slots 2=149, 8=6, 10=149,
+   *    with slot 0 non-zero (149). */
   struct nw_awdl_proto cn_slave, ch44_master;
   const uint8_t ch44_mac[6] = {0x02, 0x50, 0x00, 0x00, 0x00, 0x44};
   CHECK(nw_awdl_proto_init(&cn_slave, slave_mac, 2000u) == 0);
@@ -1220,22 +1224,40 @@ static void test_peer_ready_on_chan_and_slot8_fallback(void) {
   nw_awdl_proto_set_enabled(&ch44_master, true, NW_AWDL_OPER_MODE_AUTO, 2000u);
   ch44_master.election.self_metric = 600u;
   ch44_master.election.master_metric = 600u;
+  uint16_t mix44[16];
+  for (size_t i = 0; i < 16u; ++i) mix44[i] = 5220u;
+  mix44[2] = 5745u;
+  mix44[4] = 5745u;
+  mix44[10] = 5745u;
+  mix44[12] = 5745u;
+  CHECK(nw_awdl_proto_set_chanseq_mhz(&ch44_master, mix44, 16u) == 0);
+  for (unsigned rep = 0; rep < 2u; ++rep) {
+    uint64_t tus = 2000000ULL + (uint64_t)rep * 100000ULL;
+    CHECK(nw_awdl_proto_build_psf(&ch44_master, tus, frame, sizeof(frame), &flen) == 0);
+    CHECK(nw_awdl_classify_rx_frame(frame, flen, 5745u, -35, tus, &meta) == NW_MGMT_RX_AWDL_PSF);
+    CHECK(nw_awdl_proto_ingest_rx(&cn_slave, &meta, frame, flen, (uint64_t)(tus / 1000ULL)) == 0);
+    CHECK(nw_awdl_proto_master_channel(&cn_slave) == 149u);
+    CHECK(cn_slave.active_chanseq[0] == 149u && cn_slave.active_chanseq[2] == 149u &&
+          cn_slave.active_chanseq[8] == 6u && cn_slave.active_chanseq[10] == 149u);
+    CHECK(cn_slave.idle_chanseq[0] == 149u && cn_slave.idle_chanseq[2] == 149u &&
+          cn_slave.idle_chanseq[8] == 6u && cn_slave.idle_chanseq[10] == 149u);
+    for (size_t i = 0; i < 16u; ++i) {
+      CHECK(cn_slave.active_chanseq[i] != 44u);
+      CHECK(cn_slave.idle_chanseq[i] != 44u);
+    }
+  }
+  /* Even if a CN Master sends ch 44 in all 16 slots (zero 149/6), fallback keeps 0/2/10=149, 8=6. */
   uint16_t all44[16];
   for (size_t i = 0; i < 16u; ++i) all44[i] = 5220u;
   CHECK(nw_awdl_proto_set_chanseq_mhz(&ch44_master, all44, 16u) == 0);
-  CHECK(nw_awdl_proto_build_psf(&ch44_master, 2000000ULL, frame, sizeof(frame), &flen) == 0);
-  CHECK(nw_awdl_classify_rx_frame(frame, flen, 5220u, -35, 2000000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
-  CHECK(nw_awdl_proto_ingest_rx(&cn_slave, &meta, frame, flen, 2000u) == 0);
-  bool act_has_149 = false, act_has_6 = false, idle_has_149 = false, idle_has_6 = false;
-  for (size_t i = 0; i < 16u; ++i) {
-    if (cn_slave.active_chanseq[i] == 149u) act_has_149 = true;
-    if (cn_slave.active_chanseq[i] == 6u) act_has_6 = true;
-    if (cn_slave.idle_chanseq[i] == 149u) idle_has_149 = true;
-    if (cn_slave.idle_chanseq[i] == 6u) idle_has_6 = true;
-  }
-  CHECK(cn_slave.active_chanseq[0] != 0u && cn_slave.idle_chanseq[0] != 0u);
-  CHECK(act_has_149 && act_has_6);
-  CHECK(idle_has_149 && idle_has_6);
+  CHECK(nw_awdl_proto_build_psf(&ch44_master, 2300000ULL, frame, sizeof(frame), &flen) == 0);
+  CHECK(nw_awdl_classify_rx_frame(frame, flen, 5220u, -35, 2300000ULL, &meta) == NW_MGMT_RX_AWDL_PSF);
+  CHECK(nw_awdl_proto_ingest_rx(&cn_slave, &meta, frame, flen, 2300u) == 0);
+  CHECK(nw_awdl_proto_master_channel(&cn_slave) == 149u);
+  CHECK(cn_slave.active_chanseq[0] == 149u && cn_slave.active_chanseq[2] == 149u &&
+        cn_slave.active_chanseq[8] == 6u && cn_slave.active_chanseq[10] == 149u);
+  CHECK(cn_slave.idle_chanseq[0] == 149u && cn_slave.idle_chanseq[2] == 149u &&
+        cn_slave.idle_chanseq[8] == 6u && cn_slave.idle_chanseq[10] == 149u);
 }
 
 int main(void) {
