@@ -43,6 +43,8 @@
 #define NW_AWDL_DIAG_INTERVAL_MS      30000u
 #define NW_AWDL_UC_HOLD_MAX_MS        320u
 #define NW_AWDL_RX_DEDUP_SLOTS        16u
+#define NW_AWDL_TX_INFLIGHT_CAP       6u
+#define NW_AWDL_TX_INFLIGHT_STALE_US  80000ULL
 
 struct nw_awdl_rx_dedup {
   uint8_t sa[6];
@@ -740,6 +742,9 @@ void nw_awdl_mgmt_tx_compl_hook(uint32_t status, const uint8_t *frame, uint32_t 
       rt->ua.txl_n++;
       rt->ua.txl_sum_us += lat;
       if (lat > rt->ua.txl_max_us) rt->ua.txl_max_us = lat;
+      if (rt->tx_count > 0u && rt->txq_count < NW_AWDL_TX_INFLIGHT_CAP) {
+        rt->tx_kick = true;
+      }
     }
   }
   lx_shared_spin_unlock(&g_awdl_lock);
@@ -1168,6 +1173,17 @@ static void awdl_log_tlv_list(const char *tag, const uint8_t *frame, size_t flen
       pos += 3u + l;
     }
   }
+}
+
+static bool awdl_tx_inflight_full_locked(struct nw_awdl_runtime *rt, uint64_t now_us) {
+  if ((rt->tx_compl_ok + rt->tx_compl_err) == 0u) return false;
+  while (rt->txq_count > 0u &&
+         now_us >= rt->txq_us[rt->txq_head] &&
+         (now_us - rt->txq_us[rt->txq_head]) >= NW_AWDL_TX_INFLIGHT_STALE_US) {
+    rt->txq_head = (uint8_t)((rt->txq_head + 1u) % 16u);
+    rt->txq_count--;
+  }
+  return rt->txq_count >= NW_AWDL_TX_INFLIGHT_CAP;
 }
 
 static bool awdl_tx_slot_ready_locked(const struct nw_awdl_runtime *rt,
@@ -1700,11 +1716,13 @@ void nw_awdl_bridge_step(void) {
           bool d_uc = false, d_on = false;
           lx_shared_spin_lock(&g_awdl_lock);
           uint32_t pick = rt->tx_count;
-          for (uint32_t i = 0; i < rt->tx_count; i++) {
-            uint32_t idx = (rt->tx_head + i) % NW_AWDL_TX_RING_SLOTS;
-            if (awdl_tx_slot_ready_locked(rt, &rt->tx_slots[idx], target_freq, step_ms, step_us)) {
-              pick = i;
-              break;
+          if (!awdl_tx_inflight_full_locked(rt, step_us)) {
+            for (uint32_t i = 0; i < rt->tx_count; i++) {
+              uint32_t idx = (rt->tx_head + i) % NW_AWDL_TX_RING_SLOTS;
+              if (awdl_tx_slot_ready_locked(rt, &rt->tx_slots[idx], target_freq, step_ms, step_us)) {
+                pick = i;
+                break;
+              }
             }
           }
           if (pick < rt->tx_count) {
@@ -1754,7 +1772,7 @@ void nw_awdl_bridge_step(void) {
                        (rt->af_tx_slots[rt->af_tx_head].freq_mhz == 0u ||
                         rt->af_tx_slots[rt->af_tx_head].freq_mhz == target_freq);
         bool more_data = false;
-        if (slot_freq != 0u && target_freq == slot_freq) {
+        if (slot_freq != 0u && target_freq == slot_freq && !awdl_tx_inflight_full_locked(rt, rearm_us)) {
           for (uint32_t i = 0; i < rt->tx_count; i++) {
             uint32_t idx = (rt->tx_head + i) % NW_AWDL_TX_RING_SLOTS;
             if (awdl_tx_slot_ready_locked(rt, &rt->tx_slots[idx], target_freq, rearm_ms, rearm_us)) {

@@ -1285,6 +1285,31 @@ static void awdl_cd88am_unicast_gating_regression(struct net_device *dev) {
   assert(nw_awdl_bridge_ua_stats_get(&u3) == 0);
   assert(u3.txd_uc == u0.txd_uc + 2u);
 
+  /* WMI in-flight pacing: once completions are active, Data TX caps in-flight uncompleted frames
+   * at 6 so a TCP burst cannot flood WCN7850's off-channel queue and suffer end-of-slot discards;
+   * subsequent completions re-arm tx_kick and drain the rest cleanly. */
+  u8 dummy_g[24];
+  memset(dummy_g, 0, sizeof(dummy_g));
+  dummy_g[0] = 0x08u; dummy_g[4] = 0x33u; dummy_g[5] = 0x33u;
+  for (unsigned k = 0; k < 20u; k++) nw_awdl_mgmt_tx_compl_hook(0u, dummy_g, sizeof(dummy_g));
+  if (hw_roc_running) simulate_hw_roc_expire();
+  ticks = t0 + 660u; /* slot 10 on ch 149 */
+  nw_mainline_run();
+  nw_mainline_run();
+  for (unsigned k = 0; k < 16u; k++) nw_awdl_mgmt_tx_compl_hook(0u, dummy_g, sizeof(dummy_g));
+  struct nw_awdl_ua_stats p0, p1, p2;
+  assert(nw_awdl_bridge_ua_stats_get(&p0) == 0);
+  for (unsigned k = 0; k < 10u; k++) assert(nw_wifi_awdl_tx(mc_eth, sizeof(mc_eth)) == 0);
+  nw_mainline_run();
+  nw_mainline_run();
+  assert(nw_awdl_bridge_ua_stats_get(&p1) == 0);
+  assert(p1.txd_group == p0.txd_group + 6u);
+  for (unsigned k = 0; k < 6u; k++) nw_awdl_mgmt_tx_compl_hook(0u, dummy_g, sizeof(dummy_g));
+  assert(nw_awdl_bridge_next_wait_ms(100u) == 0u);
+  nw_mainline_run();
+  assert(nw_awdl_bridge_ua_stats_get(&p2) == 0);
+  assert(p2.txd_group == p0.txd_group + 10u);
+
   assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
   nw_mainline_run();
   nw_wifi_disconnect();
