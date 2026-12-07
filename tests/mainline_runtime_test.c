@@ -189,10 +189,17 @@ static void data_boundary(struct net_device *dev) {
   assert(reads == 1 && releases == 2); /* A previous connection's payload is never copied or sent. */
   assert(nw_wifi_tx_packet(ethernet, 60, read_packet, release_packet) == -ENOBUFS && releases == 2);
   authorized_fixture();
-  for (unsigned i = 0; i < 256; i++) assert(!nw_wifi_tx_packet(ethernet, 60, read_packet, release_packet));
-  assert(nw_wifi_tx_packet(ethernet, 60, read_packet, release_packet) == -ENOBUFS);
-  nw_wifi_disconnect(); nw_mainline_poll(); for (unsigned i = 0; i < 8; i++) lx_pump();
-  assert(!nw_mainline_pending() && reads == 1 && releases == 258);
+  unsigned allocs_before_tx = allocations;
+  for (unsigned i = 0; i < NW_TX_RING_SLOTS; i++) {
+    int wake_needed = -1;
+    assert(!nw_wifi_tx_packet_ex(ethernet, 60, read_packet, release_packet, 0u, &wake_needed));
+    assert(wake_needed == (i == 0 ? 1 : 0));
+  }
+  assert(allocations == allocs_before_tx); /* Fixed-ring TX must perform zero heap allocations per enqueue. */
+  int wake_overflow = -1;
+  assert(nw_wifi_tx_packet_ex(ethernet, 60, read_packet, release_packet, 0u, &wake_overflow) == -ENOBUFS && wake_overflow == 0);
+  nw_wifi_disconnect(); nw_mainline_poll(); for (unsigned i = 0; i < 16; i++) lx_pump();
+  assert(!nw_mainline_pending() && reads == 1 && releases == NW_TX_RING_SLOTS + 2u);
   struct sk_buff *parent = alloc_skb(1632, GFP_KERNEL), *child = alloc_skb(64, GFP_KERNEL); assert(parent && child);
   skb_reserve(parent, 32); memcpy(skb_put(parent, 1600), ethernet, 1600);
   skb_reserve(child, 32); memcpy(skb_put(child, 32), ethernet, 32);
@@ -1707,6 +1714,118 @@ static void awdl_cd88av_reo_restore_and_stream_coex_regression(struct net_device
   nw_awdl_bridge_register_rx_filter(NULL, NULL);
   assert(interfaces == interfaces_before && awdl_rx_filter_state == 0 && p2p_roc.state == NW_ROC_IDLE && warn_count == 0);
 }
+static unsigned rx_ex_calls;
+static u32 rx_ex_last_csum;
+static void receive_packet_ex(void *context, size_t length, nw_packet_reader reader, uint32_t csum_flags) {
+  (void)context; (void)length; (void)reader;
+  rx_ex_calls++; rx_ex_last_csum = csum_flags;
+}
+static void wifi_perf_cd88aw_regression(struct net_device *dev) {
+  /* 1. RX checksum offload propagation: CHECKSUM_UNNECESSARY -> NW_CSUM_RX_VALID, CHECKSUM_NONE -> 0. */
+  rx_ex_calls = 0; rx_ex_last_csum = 0;
+  struct nw_wifi_events ev = { .rx_packet_ex = receive_packet_ex };
+  nw_wifi_set_events(&ev);
+  struct sk_buff *rx1 = alloc_skb(128, GFP_KERNEL); assert(rx1);
+  skb_reserve(rx1, 32); memcpy(skb_put(rx1, 64), ethernet, 64);
+  rx1->protocol = eth_type_trans(rx1, dev); rx1->ip_summed = CHECKSUM_UNNECESSARY;
+  assert(!dev->input(dev, rx1) && rx_ex_calls == 1 && rx_ex_last_csum == NW_CSUM_RX_VALID);
+  struct sk_buff *rx2 = alloc_skb(128, GFP_KERNEL); assert(rx2);
+  skb_reserve(rx2, 32); memcpy(skb_put(rx2, 64), ethernet, 64);
+  rx2->protocol = eth_type_trans(rx2, dev); rx2->ip_summed = CHECKSUM_NONE;
+  assert(!dev->input(dev, rx2) && rx_ex_calls == 2 && rx_ex_last_csum == 0u);
+  nw_wifi_set_events(&(struct nw_wifi_events){ 0 });
+
+  /* 2. TX checksum offload metadata: IPv4 TCP, IPv4 UDP, IPv6 TCP, and IPv6 extension-header SW fallback. */
+  struct sk_buff *tx_tcp4 = alloc_skb(128, GFP_KERNEL); assert(tx_tcp4);
+  skb_reserve(tx_tcp4, 32);
+  u8 *p = skb_put(tx_tcp4, 14 + 20 + 20); memset(p, 0, 54);
+  p[12] = 0x08; p[13] = 0x00; p[14] = 0x45; p[14 + 9] = 6;
+  tx_tcp4->ip_summed = CHECKSUM_NONE;
+  apply_tx_csum(tx_tcp4, NW_CSUM_TX_TCP4);
+  assert(tx_tcp4->ip_summed == CHECKSUM_PARTIAL && tx_tcp4->csum_offset == 16u &&
+         tx_tcp4->csum_start == (u16)(skb_headroom(tx_tcp4) + 34u));
+  kfree_skb(tx_tcp4);
+
+  struct sk_buff *tx_udp4 = alloc_skb(128, GFP_KERNEL); assert(tx_udp4);
+  skb_reserve(tx_udp4, 32);
+  p = skb_put(tx_udp4, 14 + 20 + 8); memset(p, 0, 42);
+  p[12] = 0x08; p[13] = 0x00; p[14] = 0x45; p[14 + 9] = 17;
+  tx_udp4->ip_summed = CHECKSUM_NONE;
+  apply_tx_csum(tx_udp4, NW_CSUM_TX_UDP4);
+  assert(tx_udp4->ip_summed == CHECKSUM_PARTIAL && tx_udp4->csum_offset == 6u &&
+         tx_udp4->csum_start == (u16)(skb_headroom(tx_udp4) + 34u));
+  kfree_skb(tx_udp4);
+
+  struct sk_buff *tx_tcp6 = alloc_skb(128, GFP_KERNEL); assert(tx_tcp6);
+  skb_reserve(tx_tcp6, 32);
+  p = skb_put(tx_tcp6, 14 + 40 + 20); memset(p, 0, 74);
+  p[12] = 0x86; p[13] = 0xdd; p[14] = 0x60; p[14 + 6] = 6;
+  tx_tcp6->ip_summed = CHECKSUM_NONE;
+  apply_tx_csum(tx_tcp6, NW_CSUM_TX_TCP6);
+  assert(tx_tcp6->ip_summed == CHECKSUM_PARTIAL && tx_tcp6->csum_offset == 16u &&
+         tx_tcp6->csum_start == (u16)(skb_headroom(tx_tcp6) + 54u));
+  kfree_skb(tx_tcp6);
+
+  struct sk_buff *tx_udp6_ext = alloc_skb(128, GFP_KERNEL); assert(tx_udp6_ext);
+  skb_reserve(tx_udp6_ext, 32);
+  p = skb_put(tx_udp6_ext, 14 + 40 + 8 + 8); memset(p, 0, 70);
+  p[12] = 0x86; p[13] = 0xdd; p[14] = 0x60; p[14 + 6] = 60; /* Dest Options ext hdr */
+  p[14 + 40] = 17; p[14 + 41] = 0; /* next=UDP, len=(0+1)*8=8 */
+  tx_udp6_ext->ip_summed = CHECKSUM_NONE;
+  apply_tx_csum(tx_udp6_ext, NW_CSUM_TX_UDP6);
+  /* IPv6 extension-header frames finalize checksum in software -> CHECKSUM_NONE with non-zero UDP checksum. */
+  assert(tx_udp6_ext->ip_summed == CHECKSUM_NONE &&
+         (p[14 + 40 + 8 + 6] != 0 || p[14 + 40 + 8 + 7] != 0));
+  kfree_skb(tx_udp6_ext);
+
+  /* 3. Sustained bulk-download AWDL backoff: >= 500 frames/250 ms sets bulk_throughput
+   *    and widens idle off-channel ROC gap to 2000 ms (>= 96% home airtime across 2.2 s). */
+  authorized_fixture();
+  lx_shared_spin_lock(&boundary_lock);
+  status.freq_mhz = 5180u;
+  lx_shared_spin_unlock(&boundary_lock);
+  nw_awdl_bridge_register_rx_filter(mock_awdl_rx_filter, NULL);
+  awdl_rx_filter_state = 0;
+  assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, NULL) == 0);
+  nw_awdl_bridge_notify_country("CN");
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  nw_wifi_stats.frames += NW_STA_BULK_THRESHOLD;
+  struct nw_sta_coex_state coex;
+  nw_mainline_p2p_coex_get(&coex);
+  assert(coex.connected && coex.high_throughput && coex.bulk_throughput);
+  unsigned bulk_offchan_rocs = 0u, bulk_home_ticks = 0u, bulk_total_ticks = 0u, bulk_roc_age = 0u;
+  for (unsigned step = 0u; step < 140u; step++) { /* 140 * 16 = 2240 ms */
+    if ((step % 4u) == 0u) nw_wifi_stats.frames += 200u; /* ~3125 pps sustained bulk download */
+    ticks += 16u;
+    if (hw_roc_running) {
+      bulk_roc_age += 16u;
+      if (bulk_roc_age >= hw_roc_last_duration) {
+        simulate_hw_roc_expire();
+        bulk_roc_age = 0u;
+      }
+    }
+    unsigned prev_starts = hw_roc_starts;
+    nw_mainline_run();
+    bulk_total_ticks++;
+    if (hw_roc_starts > prev_starts) {
+      bulk_roc_age = 0u;
+      if (hw_roc_freq != 5180u) bulk_offchan_rocs++;
+    }
+    if (!hw_roc_running) {
+      assert(awdl_rx_filter_state == 0);
+      bulk_home_ticks++;
+    }
+  }
+  assert(bulk_offchan_rocs <= 1u);
+  assert(bulk_home_ticks * 100u >= bulk_total_ticks * 96u);
+  assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
+  nw_mainline_run();
+  nw_wifi_disconnect();
+  nw_mainline_run();
+  nw_awdl_bridge_register_rx_filter(NULL, NULL);
+}
 int main(void) {
   lx_plat = &platform; lx_root_init();
   fail_allocation = true; assert(nw_mainline_init() == -ENOMEM); nw_mainline_shutdown();
@@ -1770,6 +1889,7 @@ int main(void) {
   awdl_cd88am_unicast_gating_regression(dev);
   awdl_cd88at_roc_slot_bound_and_sta_coex_regression(dev);
   awdl_cd88av_reo_restore_and_stream_coex_regression(dev);
+  wifi_perf_cd88aw_regression(dev);
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
   lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }

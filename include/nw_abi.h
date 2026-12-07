@@ -33,6 +33,7 @@ struct nw_board {
   int (*msi_target)(uint32_t *lo, uint32_t *hi, uint32_t *data);   /* where the endpoint writes to raise vector 0 */
   void *(*map_phys)(uint64_t pa, size_t n);
   unsigned diagnostics;                              /* nonzero: also ask the firmware for its receive statistics while frames arrive */
+  uint16_t pci_mrrs;                                 /* PCIe Max Read Request Size in bytes (0 = default 512; 128..4096) */
 };
 struct nw_wifi_stats { uint32_t stage, scans, frames, beacons, bss_seen; int last_err; };
 /* Cumulative buffer counters; snapshots do not reset live ownership counts. */
@@ -61,6 +62,13 @@ struct nw_wifi_status {
   uint32_t freq_mhz; int8_t signal_dbm; uint8_t mac[6]; uint32_t channels, tx_rate_100kbps;
   uint8_t phy_mode, mcs, nss, bw_code;
 };
+enum {
+  NW_CSUM_RX_VALID = 1u << 0,
+  NW_CSUM_TX_TCP4  = 1u << 1,
+  NW_CSUM_TX_UDP4  = 1u << 2,
+  NW_CSUM_TX_TCP6  = 1u << 3,
+  NW_CSUM_TX_UDP6  = 1u << 4,
+};
 typedef int (*nw_packet_reader)(void *context, size_t offset, void *destination, size_t length);
 struct nw_wifi_events {
   void (*scan_done)(void);
@@ -70,6 +78,7 @@ struct nw_wifi_events {
   void (*rx_flush)(void);                          /* end of a bounded receive batch */
   void (*rx_packet)(void *context, size_t length, nw_packet_reader reader); /* synchronous borrowed fragments */
   void (*link_update)(const struct nw_wifi_status *status); /* cached peer signal changed */
+  void (*rx_packet_ex)(void *context, size_t length, nw_packet_reader reader, uint32_t csum_flags); /* optional: with HW RX checksum status */
 };
 void nw_wifi_set_events(const struct nw_wifi_events *ev);
 int nw_wifi_scan(const uint8_t *ssid, size_t len);                       /* ssid may be NULL (all networks) */
@@ -88,6 +97,8 @@ int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 qu
 /* A successful queue takes ownership; release runs once on the wireless worker.
  * A rejected queue leaves ownership with the caller. No payload copy here. */
 int nw_wifi_tx_packet(void *context, size_t length, nw_packet_reader reader, void (*release)(void *));
+int nw_wifi_tx_packet_ex(void *context, size_t length, nw_packet_reader reader, void (*release)(void *),
+                         uint32_t csum_flags, int *wake_needed);
 void nw_wifi_status_get(struct nw_wifi_status *st);
 void nw_wifi_tx_reasons(char *text, int size);                          /* the driver's transmit completion counts, as text */
 void nw_wifi_link_state(char *text, int size); /* worker only; reads cached peer rates, no firmware request */

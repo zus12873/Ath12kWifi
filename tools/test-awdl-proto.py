@@ -189,9 +189,12 @@ if "ath12k_wifi7_awdl_reinject_is_dup(" not in w7_dp_mon_src:
     raise SystemExit("FAIL: wifi7/dp_mon.c missing per-MPDU reinject duplicate filter (cd88av)")
 if "if (ar->monitor_started) {\n\t\t\t\t\tif (ath12k_dp_mon_comp_ppduid(" not in w7_dp_mon_src:
     raise SystemExit("FAIL: wifi7/dp_mon.c must guard ppdu_id mismatch stall behind ar->monitor_started (cd88av)")
-if "if (!ar->monitor_started && nw_awdl_bridge_is_active() && orig_budget > 0)" not in w7_dp_mon_src:
-    raise SystemExit("FAIL: wifi7/dp_mon.c must drain rxdma_err_dst_ring when status ring is empty (cd88av)")
-print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c/dp_rx.c/dp_mon.c cd88av invariants check")
+if "if (!ar->monitor_started && nw_awdl_bridge_is_active() && orig_budget > 0)" in w7_dp_mon_src or \
+   "if (!dest_drained && !ar->monitor_started && orig_budget > 0)" in w7_dp_mon_src:
+    raise SystemExit("FAIL: wifi7/dp_mon.c must NOT drain rxdma_err_dst_ring outside PPDU_DONE (cd88aw safety)")
+if "(*budget > 0) ? *budget : orig_budget," not in w7_dp_mon_src:
+    raise SystemExit("FAIL: wifi7/dp_mon.c missing bounded PPDU_DONE mon_dest_process quota (cd88aw)")
+print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c/dp_rx.c/dp_mon.c cd88aw invariants check")
 
 (out / "report.json").write_text(json.dumps({
     "passed": True,

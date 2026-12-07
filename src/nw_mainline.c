@@ -47,9 +47,19 @@ static u64 scan_deadline;
 static bool scan_waiting, active_scan_unscoped;
 static u64 join_deadline;
 static bool join_waiting;
-struct tx_packet { struct tx_packet *next; unsigned length, epoch; void *context; nw_packet_reader reader; void (*release)(void *); u8 bytes[]; };
-static struct tx_packet *tx_head, *tx_tail;
-static unsigned tx_count, tx_bytes, epoch;
+#define NW_TX_RING_SLOTS 1024u
+#define NW_TX_RING_MASK  (NW_TX_RING_SLOTS - 1u)
+#define NW_TX_MAX_BYTES  (2u * 1024u * 1024u)
+struct tx_slot {
+  unsigned length, epoch;
+  u32 csum_flags;
+  void *context;
+  nw_packet_reader reader;
+  void (*release)(void *);
+  u8 *copy;
+};
+static struct tx_slot *tx_ring;
+static unsigned tx_head, tx_tail, tx_count, tx_bytes, epoch;
 static bool stopping;
 static bool teardown_active;
 static bool scan_ack_pending;
@@ -61,11 +71,13 @@ static enum nw_roc_end_reason p2p_preempt_reason;
 #define NW_STA_ACTIVITY_HOLD_MS      1000u
 #define NW_STA_INTERACTIVE_THRESHOLD 2u
 #define NW_STA_ACTIVITY_THRESHOLD    16u
+#define NW_STA_BULK_THRESHOLD        500u
 static u64 sta_tx_frames;
 static u64 sta_activity_window_ms;
 static u64 sta_activity_sample_frames;
 static u64 sta_interactive_until_ms;
 static u64 sta_high_throughput_until_ms;
+static u64 sta_bulk_throughput_until_ms;
 static struct work_struct transmit_work;
 static void transmit(void);
 static void transmit_run(struct work_struct *work) {
@@ -92,6 +104,8 @@ static void sync_p2p_coex_locked(void) {
       sta_interactive_until_ms = now_ms + NW_STA_ACTIVITY_HOLD_MS;
     if (delta >= NW_STA_ACTIVITY_THRESHOLD)
       sta_high_throughput_until_ms = now_ms + NW_STA_ACTIVITY_HOLD_MS;
+    if (delta >= NW_STA_BULK_THRESHOLD)
+      sta_bulk_throughput_until_ms = now_ms + NW_STA_ACTIVITY_HOLD_MS;
     if (sta_activity_window_ms == 0 || now_ms < sta_activity_window_ms ||
         now_ms - sta_activity_window_ms >= NW_STA_ACTIVITY_WINDOW_MS) {
       sta_activity_window_ms = now_ms;
@@ -99,11 +113,14 @@ static void sync_p2p_coex_locked(void) {
     }
     p2p_coex.sta_active = sta_interactive_until_ms > now_ms;
     p2p_coex.high_throughput = sta_high_throughput_until_ms > now_ms;
+    p2p_coex.bulk_throughput = sta_bulk_throughput_until_ms > now_ms;
   } else {
     sta_interactive_until_ms = 0;
     sta_high_throughput_until_ms = 0;
+    sta_bulk_throughput_until_ms = 0;
     p2p_coex.sta_active = false;
     p2p_coex.high_throughput = false;
+    p2p_coex.bulk_throughput = false;
   }
   nw_vdev_set_primary_state(&p2p_vdevs, p2p_coex.connected, p2p_coex.home_freq_mhz);
 }
@@ -176,6 +193,11 @@ static int input(struct net_device *dev, struct sk_buff *packet) {
   if (!skb_mac_header_was_set(packet) || skb_headroom(packet) < ETH_HLEN ||
       skb_mac_header(packet) != packet->data - ETH_HLEN) { rx_drops++; kfree_skb(packet); return -EINVAL; }
   skb_push(packet, ETH_HLEN);
+  const u32 csum_flags = packet->ip_summed == CHECKSUM_UNNECESSARY ? NW_CSUM_RX_VALID : 0u;
+  if (nw_events.rx_packet_ex) {
+    nw_wifi_stats.frames++; nw_events.rx_packet_ex(packet, packet->len, packet_read, csum_flags);
+    kfree_skb(packet); return 0;
+  }
   if (nw_events.rx_packet) {
     nw_wifi_stats.frames++; nw_events.rx_packet(packet, packet->len, packet_read);
     kfree_skb(packet); return 0;
@@ -204,6 +226,7 @@ static void clear_connection(unsigned state) {
   status.ssid_len = 0; memset(status.ssid, 0, sizeof(status.ssid)); status.freq_mhz = 0; status.signal_dbm = 0;
   sta_interactive_until_ms = 0;
   sta_high_throughput_until_ms = 0;
+  sta_bulk_throughput_until_ms = 0;
 }
 static void promote_queued_scan_locked(void) {
   if (queued_scan.operation != NW_CONTROL_SCAN_REQUEST || ui.operation ||
@@ -331,12 +354,16 @@ int nw_mainline_init(void) {
   sta_activity_sample_frames = (u64)READ_ONCE(nw_wifi_stats.frames);
   sta_interactive_until_ms = 0;
   sta_high_throughput_until_ms = 0;
+  sta_bulk_throughput_until_ms = 0;
+  tx_head = tx_tail = tx_count = tx_bytes = 0;
   nw_awdl_rx_hook_unbind(NULL);
   nw_awdl_bridge_init();
   INIT_WORK(&transmit_work, transmit_run);
-  /* Keep the UI snapshot outside the kernel collection's fixed data gap. */
+  /* Keep the UI snapshot and TX ring outside the kernel collection's fixed data gap. */
   bsses = kcalloc(UI_BSS_MAX, sizeof(*bsses), GFP_KERNEL);
   if (!bsses) return -ENOMEM;
+  tx_ring = kcalloc(NW_TX_RING_SLOTS, sizeof(*tx_ring), GFP_KERNEL);
+  if (!tx_ring) { kfree(bsses); bsses = NULL; return -ENOMEM; }
   const struct nw_cfg80211_observer callbacks = {
     .ready = ready,
     .event = event,
@@ -468,55 +495,143 @@ void nw_mainline_signal_update(const u8 *bssid, int signal) {
   lx_shared_spin_unlock(&boundary_lock);
   if (changed && nw_events.link_update) nw_events.link_update(&snapshot);
 }
-static int queue_packet(struct tx_packet *packet) {
-  unsigned length = packet->length; packet->next = NULL;
+static int queue_slot(const struct tx_slot *slot, int *wake_needed) {
   lx_shared_spin_lock(&boundary_lock);
-  if (stopping || status.state != NW_STA_UP || tx_count >= 256 || tx_bytes + length > 512 * 1024) {
-    lx_shared_spin_unlock(&boundary_lock); lx_free(packet); return -ENOBUFS;
+  if (stopping || status.state != NW_STA_UP || !tx_ring ||
+      tx_count >= NW_TX_RING_SLOTS || tx_bytes + slot->length > NW_TX_MAX_BYTES) {
+    lx_shared_spin_unlock(&boundary_lock);
+    if (wake_needed) *wake_needed = 0;
+    return -ENOBUFS;
   }
-  packet->epoch = epoch;
-  if (tx_tail) tx_tail->next = packet; else tx_head = packet;
-  tx_tail = packet; tx_count++; tx_bytes += length; sta_tx_frames++; lx_shared_spin_unlock(&boundary_lock); return 0;
+  struct tx_slot *dst = &tx_ring[tx_tail];
+  *dst = *slot;
+  dst->epoch = epoch;
+  tx_tail = (tx_tail + 1u) & NW_TX_RING_MASK;
+  tx_count++;
+  tx_bytes += slot->length;
+  sta_tx_frames++;
+  if (wake_needed) *wake_needed = (tx_count == 1u) ? 1 : 0;
+  lx_shared_spin_unlock(&boundary_lock);
+  return 0;
 }
 int nw_wifi_tx(const u8 *bytes, size_t length) {
   if (!bytes || length < ETH_HLEN || length > 2000) return -EINVAL;
-  struct tx_packet *packet = lx_alloc(sizeof(*packet) + length, 1);
-  if (!packet) return -ENOMEM;
-  packet->length = length; memcpy(packet->bytes, bytes, length); return queue_packet(packet);
+  u8 *copy = lx_alloc(length, 0);
+  if (!copy) return -ENOMEM;
+  memcpy(copy, bytes, length);
+  struct tx_slot slot = { .length = (unsigned)length, .copy = copy };
+  int r = queue_slot(&slot, NULL);
+  if (r) lx_free(copy);
+  return r;
+}
+int nw_wifi_tx_packet_ex(void *context, size_t length, nw_packet_reader reader, void (*release)(void *),
+                         uint32_t csum_flags, int *wake_needed) {
+  if (wake_needed) *wake_needed = 0;
+  if (!context || !reader || !release || length < ETH_HLEN || length > 2000) return -EINVAL;
+  struct tx_slot slot = {
+    .length = (unsigned)length,
+    .csum_flags = csum_flags,
+    .context = context,
+    .reader = reader,
+    .release = release,
+  };
+  return queue_slot(&slot, wake_needed);
 }
 int nw_wifi_tx_packet(void *context, size_t length, nw_packet_reader reader, void (*release)(void *)) {
-  if (!context || !reader || !release || length < ETH_HLEN || length > 2000) return -EINVAL;
-  struct tx_packet *packet = lx_alloc(sizeof(*packet), 1);
-  if (!packet) return -ENOMEM;
-  packet->length = length; packet->context = context; packet->reader = reader; packet->release = release;
-  return queue_packet(packet);
+  return nw_wifi_tx_packet_ex(context, length, reader, release, 0u, NULL);
+}
+static void apply_tx_csum(struct sk_buff *packet, u32 csum_flags) {
+  if (!csum_flags || packet->len < ETH_HLEN) return;
+  const u8 *d = packet->data;
+  const u16 eth_type = get_unaligned_be16(d + 12);
+  if (eth_type == ETH_P_IP && (csum_flags & (NW_CSUM_TX_TCP4 | NW_CSUM_TX_UDP4))) {
+    if (packet->len < ETH_HLEN + 20u) return;
+    const u8 *ip = d + ETH_HLEN;
+    const unsigned ihl = (unsigned)(ip[0] & 0x0fu) * 4u;
+    const u16 frag = get_unaligned_be16(ip + 6);
+    if ((ip[0] >> 4) != 4u || ihl < 20u || (frag & 0x3fffu) != 0u) return;
+    const unsigned l4_off = ETH_HLEN + ihl;
+    const u8 proto = ip[9];
+    if (proto == 6u && (csum_flags & NW_CSUM_TX_TCP4) && packet->len >= l4_off + 20u) {
+      skb_set_transport_header(packet, (int)l4_off);
+      packet->ip_summed = CHECKSUM_PARTIAL;
+      packet->csum_start = (u16)(skb_headroom(packet) + l4_off);
+      packet->csum_offset = 16u;
+    } else if (proto == 17u && (csum_flags & NW_CSUM_TX_UDP4) && packet->len >= l4_off + 8u) {
+      skb_set_transport_header(packet, (int)l4_off);
+      packet->ip_summed = CHECKSUM_PARTIAL;
+      packet->csum_start = (u16)(skb_headroom(packet) + l4_off);
+      packet->csum_offset = 6u;
+    }
+    return;
+  }
+  if (eth_type == ETH_P_IPV6 && (csum_flags & (NW_CSUM_TX_TCP6 | NW_CSUM_TX_UDP6))) {
+    if (packet->len < ETH_HLEN + 40u) return;
+    const u8 *ip6 = d + ETH_HLEN;
+    if ((ip6[0] >> 4) != 6u) return;
+    u8 nexthdr = ip6[6];
+    unsigned off = ETH_HLEN + 40u;
+    bool has_ext = false;
+    /* Walk standard IPv6 extension headers so non-plain packets still get a valid L4 sum. */
+    for (unsigned guard = 0; guard < 8 && (nexthdr == 0u || nexthdr == 43u || nexthdr == 60u); guard++) {
+      if (packet->len < off + 8u) return;
+      unsigned ext_len = ((unsigned)d[off + 1] + 1u) * 8u;
+      if (packet->len < off + ext_len) return;
+      nexthdr = d[off];
+      off += ext_len;
+      has_ext = true;
+    }
+    if (nexthdr == 6u && (csum_flags & NW_CSUM_TX_TCP6) && packet->len >= off + 20u) {
+      skb_set_transport_header(packet, (int)off);
+      packet->ip_summed = CHECKSUM_PARTIAL;
+      packet->csum_start = (u16)(skb_headroom(packet) + off);
+      packet->csum_offset = 16u;
+      if (has_ext) (void)skb_csum_hwoffload_help(packet, 0);
+    } else if (nexthdr == 17u && (csum_flags & NW_CSUM_TX_UDP6) && packet->len >= off + 8u) {
+      skb_set_transport_header(packet, (int)off);
+      packet->ip_summed = CHECKSUM_PARTIAL;
+      packet->csum_start = (u16)(skb_headroom(packet) + off);
+      packet->csum_offset = 6u;
+      if (has_ext) (void)skb_csum_hwoffload_help(packet, 0);
+    }
+  }
 }
 static void transmit(void) {
   u64 started = lx_now_ns();
-  for (unsigned budget = 0; budget < 64; budget++) {
-    lx_shared_spin_lock(&boundary_lock); struct tx_packet *item = tx_head;
-    bool allowed = !stopping && status.state == NW_STA_UP && item && item->epoch == epoch;
-    if (item) { tx_head = item->next; if (!tx_head) tx_tail = NULL; tx_count--; tx_bytes -= item->length; }
-    lx_shared_spin_unlock(&boundary_lock); if (!item) return;
+  for (unsigned budget = 0; budget < 256; budget++) {
+    struct tx_slot item = { 0 };
+    bool have = false, allowed = false;
+    lx_shared_spin_lock(&boundary_lock);
+    if (tx_count && tx_ring) {
+      item = tx_ring[tx_head];
+      tx_head = (tx_head + 1u) & NW_TX_RING_MASK;
+      tx_count--;
+      tx_bytes -= item.length;
+      have = true;
+      allowed = !stopping && status.state == NW_STA_UP && item.epoch == epoch;
+    }
+    lx_shared_spin_unlock(&boundary_lock);
+    if (!have) return;
     struct net_device *dev = nw_cfg80211_primary();
     if (allowed && dev && netif_running(dev)) {
       unsigned reserve = dev->needed_headroom + 64;
-      struct sk_buff *packet = alloc_skb(reserve + item->length + dev->needed_tailroom, GFP_KERNEL);
+      struct sk_buff *packet = alloc_skb(reserve + item.length + dev->needed_tailroom, GFP_KERNEL);
       if (packet) {
-        skb_reserve(packet, reserve); void *destination = skb_put(packet, item->length);
-        int error = item->reader ? item->reader(item->context, 0, destination, item->length) : 0;
-        if (!item->reader) memcpy(destination, item->bytes, item->length);
+        skb_reserve(packet, reserve); void *destination = skb_put(packet, item.length);
+        int error = item.reader ? item.reader(item.context, 0, destination, item.length) : 0;
+        if (!item.reader) memcpy(destination, item.copy, item.length);
         if (error) { kfree_skb(packet); packet = NULL; }
       }
       if (packet) {
         packet->dev = dev; packet->protocol = get_unaligned((__be16 *)(packet->data + 12));
         skb_reset_mac_header(packet); skb_set_network_header(packet, ETH_HLEN); packet->ip_summed = CHECKSUM_NONE;
+        if (item.csum_flags) apply_tx_csum(packet, item.csum_flags);
         dev_queue_xmit(packet);
       }
     }
-    if (item->release) item->release(item->context);
-    lx_free(item);
-    if (lx_now_ns() - started >= 2000000ULL) return;
+    if (item.release) item.release(item.context);
+    if (item.copy) lx_free(item.copy);
+    if (lx_now_ns() - started >= 4000000ULL) return;
   }
 }
 void nw_mainline_run(void) {
@@ -646,8 +761,12 @@ void nw_mainline_shutdown(void) {
   nw_awdl_rx_hook_unbind(NULL);
   cancel_work_sync(&transmit_work);
   while (nw_mainline_tx_pending()) transmit();
-  lx_shared_spin_lock(&boundary_lock); struct nw_bss_info *snapshot = bsses; bsses = NULL; bss_count = 0; lx_shared_spin_unlock(&boundary_lock);
+  lx_shared_spin_lock(&boundary_lock);
+  struct nw_bss_info *snapshot = bsses; bsses = NULL; bss_count = 0;
+  struct tx_slot *ring = tx_ring; tx_ring = NULL; tx_head = tx_tail = tx_count = tx_bytes = 0;
+  lx_shared_spin_unlock(&boundary_lock);
   kfree(snapshot);
+  kfree(ring);
 }
 unsigned nw_mainline_next_wait_ms(unsigned maximum) {
   lx_shared_spin_lock(&boundary_lock);

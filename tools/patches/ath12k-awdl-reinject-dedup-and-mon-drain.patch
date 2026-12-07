@@ -208,35 +208,23 @@
  }
  
  static enum dp_mon_status_buf_state
-@@ -3413,14 +3494,26 @@
+@@ -3413,14 +3494,15 @@
  	enum hal_rx_mon_status hal_status;
  	struct sk_buff_head skb_list;
  	int num_buffs_reaped;
 +	int orig_budget = *budget;
-+	bool dest_drained = false;
  	struct sk_buff *skb;
  
  	__skb_queue_head_init(&skb_list);
  
  	num_buffs_reaped = ath12k_wifi7_dp_rx_reap_mon_status_ring(ar->ab, mac_id,
  								   budget, &skb_list);
--	if (!num_buffs_reaped)
-+	if (!num_buffs_reaped) {
-+		extern int nw_awdl_bridge_is_active(void);
-+		if (!ar->monitor_started && nw_awdl_bridge_is_active() && orig_budget > 0) {
-+			ppdu_info->freq = 0;
-+			ppdu_info->rssi_comb = 0;
-+			num_buffs_reaped = ath12k_wifi7_dp_rx_mon_dest_process(ar, mac_id,
-+									       orig_budget, napi);
-+			if (num_buffs_reaped > orig_budget)
-+				num_buffs_reaped = orig_budget;
-+		}
+ 	if (!num_buffs_reaped)
  		goto exit;
-+	}
  
  	while ((skb = __skb_dequeue(&skb_list))) {
  		{ extern void nw_awdl_mon_dbg(u32 idx, u32 val); nw_awdl_mon_dbg(16, 1); }
-@@ -3441,12 +3534,24 @@
+@@ -3441,12 +3523,14 @@
  				if (!ar->monitor_started)
  					nw_awdl_mon_stat_hook(1, 0);
  				pmon->mon_ppdu_status = DP_PPDU_STATUS_DONE;
@@ -244,21 +232,11 @@
 +				ath12k_wifi7_dp_rx_mon_dest_process(ar, mac_id,
 +								    (*budget > 0) ? *budget : orig_budget,
 +								    napi);
-+				dest_drained = true;
  				pmon->mon_ppdu_status = DP_PPDU_STATUS_START;
  			}
  		}
  
  		dev_kfree_skb_any(skb);
-+	}
-+
-+	if (!dest_drained && !ar->monitor_started && orig_budget > 0) {
-+		extern int nw_awdl_bridge_is_active(void);
-+		if (nw_awdl_bridge_is_active()) {
-+			ppdu_info->freq = 0;
-+			ppdu_info->rssi_comb = 0;
-+			ath12k_wifi7_dp_rx_mon_dest_process(ar, mac_id, orig_budget, napi);
-+		}
  	}
  
  exit:

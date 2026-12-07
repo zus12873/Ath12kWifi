@@ -46,6 +46,7 @@
 #define NW_AWDL_STA_ROC_MIN_GAP_MS    56u
 #define NW_AWDL_STA_IDLE_ROC_GAP_MS   192u
 #define NW_AWDL_STA_STREAM_ROC_GAP_MS 640u
+#define NW_AWDL_STA_BULK_ROC_GAP_MS   2000u
 #define NW_AWDL_STA_STREAM_XFER_GAP_MS 96u
 #define NW_AWDL_STA_ESCALATED_GAP_MS  32u
 #define NW_AWDL_STA_CH6_THROTTLE_MS   2000u
@@ -580,6 +581,12 @@ static uint32_t awdl_offchan_roc_gap_ms(const struct nw_sta_coex_state *coex,
   if (!coex || !coex->connected || coex->home_freq_mhz == 0u ||
       target_freq_mhz == 0u || target_freq_mhz == coex->home_freq_mhz)
     return 0u;
+  if (coex->bulk_throughput && !escalated && !has_pending_tx) {
+    /* Sustained STA bulk transfer while AWDL is idle: keep >97.5% home airtime
+     * so TCP cwnd does not repeatedly collapse during downloads; snaps back to
+     * 96 ms immediately if AWDL starts an active transfer. */
+    return NW_AWDL_STA_BULK_ROC_GAP_MS;
+  }
   if (coex->high_throughput) {
     /* Never let AWDL escalation override STA high_throughput down to 32 ms: keep
      * 640 ms when AWDL is idle (>93% home airtime for AirPlay/streaming) and

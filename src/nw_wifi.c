@@ -359,7 +359,7 @@ int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) {
   lx_plat = p; nw_board = b; ath12k_debug_mask = 0; /* Keep info/warnings and counters; skip HTT/WMI debug formatting in normal traffic. */
   if (!g_diag_lock_init) { spin_lock_init(&g_diag_lock); g_diag_lock_init = true; }
   g_diag_summary[0] = 0; g_country[0] = 'X'; g_country[1] = 'X'; g_country[2] = 0;
-  nw_wifi_buffer_pool_configure(1024 * 1024);
+  nw_wifi_buffer_pool_configure(12 * 1024 * 1024);
   lx_root_init(); lx_log_tap = log_tap; nw_qrtr_init();
   int r = nw_mainline_init(); if (r) goto fail;
   r = lx_init_cfg80211_init(); if (r) goto fail;

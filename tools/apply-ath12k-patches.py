@@ -23,7 +23,8 @@ patches = [("ath12k-vht-rx-mcs.patch", ["dp_rx.c"]),
            ("ath12k-awdl-roc-variants.patch", ["mac.c"]),
            ("ath12k-awdl-roc-nonblocking.patch", ["mac.c"]),
            ("ath12k-dp-peer-id-zero.patch", ["dp_peer.c"]),
-           ("ath12k-awdl-reinject-dedup-and-mon-drain.patch", ["wifi7/dp_rx.c", "wifi7/dp_mon.c"])]
+           ("ath12k-awdl-reinject-dedup-and-mon-drain.patch", ["wifi7/dp_rx.c", "wifi7/dp_mon.c"]),
+           ("ath12k-he-rx-tx-mcs-clamp.patch", ["dp_rx.c", "dp_htt.c", "wifi7/dp_tx.c"])]
 for name, targets in patches:
     patch = root / "tools/patches" / name
     inputs = {}

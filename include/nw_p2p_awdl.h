@@ -108,6 +108,7 @@ struct nw_sta_coex_state {
   bool authenticating;  /* auth / assoc / 4-way handshake in progress */
   bool connected;
   bool high_throughput; /* STA en0 actively streaming high-rate traffic */
+  bool bulk_throughput; /* STA en0 sustained bulk download/upload (>= 500 frames / 250 ms) */
   bool sta_active;      /* STA en0 has recent interactive traffic (ping / SSH / web) */
   uint32_t home_freq_mhz;
 };

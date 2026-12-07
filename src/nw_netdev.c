@@ -61,7 +61,7 @@ static void tx_worker(struct work_struct *work) {
   struct net_device *dev = tx->dev;
   u64 started = lx_now_ns();
   if (!netif_running(dev)) { tx_purge(dev); dev_put(dev); return; }
-  for (unsigned budget = 0; dev->carrier && budget < 64; budget++) {
+  for (unsigned budget = 0; dev->carrier && budget < 256; budget++) {
     int queue = tx_next_queue(dev); if (queue < 0) break;
     struct sk_buff *packet = __skb_dequeue(&tx->queues[queue]);
     unsigned cost = packet->truesize;
@@ -76,7 +76,7 @@ static void tx_worker(struct work_struct *work) {
       BUG_ON(result != NETDEV_TX_OK); tx->stats.dispatched++;
       dev->tx_backlog--; tx->memory -= cost;
     }
-    if (lx_now_ns() - started >= 2000000ULL) break;
+    if (lx_now_ns() - started >= 4000000ULL) break;
   }
   if (dev->carrier && tx_next_queue(dev) >= 0) lx_netdev_tx_kick(dev);
   dev_put(dev);
