@@ -47,9 +47,9 @@ static u64 scan_deadline;
 static bool scan_waiting, active_scan_unscoped;
 static u64 join_deadline;
 static bool join_waiting;
-#define NW_TX_RING_SLOTS 1024u
+#define NW_TX_RING_SLOTS 2048u
 #define NW_TX_RING_MASK  (NW_TX_RING_SLOTS - 1u)
-#define NW_TX_MAX_BYTES  (2u * 1024u * 1024u)
+#define NW_TX_MAX_BYTES  (4u * 1024u * 1024u)
 struct tx_slot {
   unsigned length, epoch;
   u32 csum_flags;
@@ -598,7 +598,7 @@ static void apply_tx_csum(struct sk_buff *packet, u32 csum_flags) {
 }
 static void transmit(void) {
   u64 started = lx_now_ns();
-  for (unsigned budget = 0; budget < 256; budget++) {
+  for (unsigned budget = 0; budget < 512; budget++) {
     struct tx_slot item = { 0 };
     bool have = false, allowed = false;
     lx_shared_spin_lock(&boundary_lock);

@@ -931,29 +931,71 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   assert(last_tx_len == NW_IEEE80211_HDR_LEN + sizeof(body));
   assert(memcmp(last_tx_frame + 4, bcast, 6u) == 0);
 
-  /* Bug 5 + cd88m Bug 3D: STA-throughput off-channel ROC home-channel return gap!
+  /* Bug 5 + cd88m Bug 3D + cd88ax: STA-throughput off-channel ROC home-channel return gap!
    * STA is connected on 5180 MHz, AWDL runs off-channel on 5220 MHz.
-   * With peer_count == 0 and unescalated, idle discovery enforces 192 ms gap and 56 ms dwell;
-   * once escalated or peer_count > 0, gap drops to 32 ms / 56 ms respectively. */
+   * With !sta_active (zero STA traffic), idle discovery enforces 192 ms gap and >= 56 ms dwell;
+   * with settled interactive sta_active (ping/SSH), enforces 960 ms quiet gap and <= 36 ms dwell;
+   * a fresh changed set_service_tlvs() re-arms discovery boost (192 ms gap), while identical
+   * set_service_tlvs() does NOT re-arm boost. */
   if (hw_roc_running) simulate_hw_roc_expire();
   nw_mainline_run();
   assert(p2p_roc.state == NW_ROC_IDLE);
-  /* Expire escalation window (NW_AWDL_ESCALATION_HOLD_MS = 5000 ms) so idle gap applies. */
+  /* Expire escalation window and 3000 ms discovery boost so settled behavior applies. */
   ticks += 6000u;
   nw_mainline_run();
   if (hw_roc_running) simulate_hw_roc_expire();
   nw_mainline_run();
   assert(p2p_roc.state == NW_ROC_IDLE);
   unsigned starts_after_end = hw_roc_starts;
-  /* Advance 128 ms (< 192 ms idle discovery gap) on an active 5220 MHz slot -> ROC deferred! */
+  /* Pure idle (!sta_active): 128 ms (< 192 ms) deferred, 192 ms allowed with >= 56 ms dwell. */
   ticks += 128u;
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end && p2p_roc.state == NW_ROC_IDLE);
-  /* Advance past the 192 ms idle discovery gap -> ROC allowed with >= 56 ms discovery dwell! */
   ticks += 64u;
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end + 1u && p2p_roc.state == NW_ROC_ON_CHANNEL);
   assert(hw_roc_last_duration >= 56u);
+  simulate_hw_roc_expire();
+  nw_mainline_run();
+  assert(p2p_roc.state == NW_ROC_IDLE);
+  /* Re-sending identical service_tlvs must NOT re-arm discovery boost during interactive sta_active. */
+  assert(nw_wifi_awdl_set_service_tlvs(svc_tlvs, sizeof(svc_tlvs)) == 0);
+  nw_wifi_stats.frames += 4u; /* interactive ping -> sta_active=true, high_throughput=false */
+  starts_after_end = hw_roc_starts;
+  ticks += 500u; /* < 960 ms settled interactive quiet gap -> deferred! */
+  nw_mainline_run();
+  assert(hw_roc_starts == starts_after_end && p2p_roc.state == NW_ROC_IDLE);
+  nw_wifi_stats.frames += 4u; /* keep sta_active alive */
+  ticks += 480u; /* >= 960 ms -> allowed with <= 36 ms dwell! */
+  nw_mainline_run();
+  assert(hw_roc_starts == starts_after_end + 1u && p2p_roc.state == NW_ROC_ON_CHANNEL);
+  assert(hw_roc_last_duration <= 36u);
+  simulate_hw_roc_expire();
+  nw_mainline_run();
+  assert(p2p_roc.state == NW_ROC_IDLE);
+  /* Changed non-empty service_tlvs re-arms 3000 ms discovery boost even while sta_active. */
+  u8 svc_tlvs_v2[6] = { 0x02u, 0x03u, 0x00u, 0x09u, 0x0au, 0x0bu };
+  assert(nw_wifi_awdl_set_service_tlvs(svc_tlvs_v2, sizeof(svc_tlvs_v2)) == 0);
+  nw_wifi_stats.frames += 4u;
+  starts_after_end = hw_roc_starts;
+  ticks += 128u; /* < 192 ms discovery boost gap -> deferred */
+  nw_mainline_run();
+  assert(hw_roc_starts == starts_after_end && p2p_roc.state == NW_ROC_IDLE);
+  ticks += 64u; /* >= 192 ms discovery boost gap -> allowed! */
+  nw_mainline_run();
+  assert(hw_roc_starts == starts_after_end + 1u && p2p_roc.state == NW_ROC_ON_CHANNEL);
+  /* Expire sta_active (1000 ms hold + window rollover) so baseline threshold checks start clean. */
+  simulate_hw_roc_expire();
+  ticks += 300u;
+  nw_mainline_run(); /* rolls over 250 ms sample window */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  ticks += 1100u;
+  nw_mainline_run(); /* expires 1000 ms hold with delta == 0 */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  ticks += 200u;
+  nw_mainline_run();
+  assert(p2p_roc.state == NW_ROC_ON_CHANNEL);
   /* WMI mgmt TX completions are counted by frame class (unicast data, unicast management, group addressed) and
    * status (0 sent/acked, 1 discarded, 3 no ACK, anything else); a completion without a frame only feeds the totals. */
   {
@@ -1033,7 +1075,7 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
 
   /* Responsive STA activity thresholds: 1 frame/250 ms stays idle, >= 2 frames/250 ms (ping!)
    * trips interactive sta_active, and >= 16 frames/250 ms (64 pps) trips high_throughput and
-   * enforces the 640 ms home-channel gap while unescalated! */
+   * enforces the 1000 ms home-channel gap while unescalated! */
   nw_wifi_stats.frames += 1u;
   struct nw_sta_coex_state coex_snap;
   nw_mainline_p2p_coex_get(&coex_snap);
@@ -1044,10 +1086,11 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   nw_wifi_stats.frames += 16u;
   nw_mainline_p2p_coex_get(&coex_snap);
   assert(coex_snap.connected && coex_snap.sta_active && coex_snap.high_throughput && coex_snap.home_freq_mhz == 5180u);
-  ticks += 500u; /* > 250 ms old gap, but < 640 ms streaming gap */
+  ticks += 800u; /* > 640 ms old gap, but < 1000 ms cd88ax streaming gap */
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end && p2p_roc.state == NW_ROC_IDLE);
-  ticks += 160u; /* now 660 ms >= 640 ms since last off-channel ROC end -> allowed! */
+  nw_wifi_stats.frames += 20u; /* keep high_throughput active across 1000 ms */
+  ticks += 220u; /* now 1020 ms >= 1000 ms since last off-channel ROC end -> allowed! */
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end + 1u && p2p_roc.state == NW_ROC_ON_CHANNEL);
   /* Precedence guard: even when AWDL is escalated (TCP SYN) during STA high_throughput,
@@ -1550,11 +1593,11 @@ static void awdl_cd88at_roc_slot_bound_and_sta_coex_regression(struct net_device
   assert(hw_roc_cancels == cancels_before + 1u);
   assert(p2p_roc.state == NW_ROC_IDLE && !hw_roc_running);
 
-  /* 3. Interactive STA traffic (ping: 2 frames every 250 ms, NOT high_throughput) with CN peer:
-   *    across 2 full superframes (2097 ms), EVERY ch 149 slot 2 & 10 MUST fire (>= 4 visits),
-   *    redundant slot 0 MUST be skipped (total ch 149 <= 4), ch 6 MUST be throttled (<= 1),
-   *    and idle maintenance dwell MUST be capped <= 36 ms (>85% en0 home ch 44 airtime)! */
-  ticks = t_base + 1049u; /* align to start of next superframe (16 * 65.536 = 1048.576 ms) */
+  /* 3. Interactive STA traffic (ping: 2 frames every 250 ms, NOT high_throughput) with CN peer
+   *    after discovery boost settles (3 superframes past t_base): enforces 960 ms quiet gap so
+   *    across 2 full superframes (2097 ms), ch 149 fires ~1/superframe (2 visits, keeping peers
+   *    well inside 5 s expiry), ch 6 is throttled (<= 1), and dwell stays <= 36 ms (>93% home airtime)! */
+  ticks = t_base + 3146u; /* 3 * 1048.576 ms: past 3000 ms discovery boost */
   assert(nw_awdl_proto_build_psf(&apple_peer, ticks * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
   assert(nw_awdl_mgmt_rx_hook(psf, psf_len, 5745u, -40, ticks * 1000ULL) == 1);
   nw_mainline_run();
@@ -1562,7 +1605,7 @@ static void awdl_cd88at_roc_slot_bound_and_sta_coex_regression(struct net_device
   nw_mainline_run();
   unsigned rocs_149 = 0u, rocs_6 = 0u, max_idle_dwell = 0u;
   unsigned roc_age_ms = 0u;
-  for (unsigned step = 0u; step < 132u; step++) { /* 132 * 16 = 2112 ms (~2 superframes) */
+  for (unsigned step = 0u; step < 198u; step++) { /* 198 * 16 = 3168 ms (~3 superframes) */
     if ((step % 16u) == 0u) nw_wifi_stats.frames += 2u; /* steady 8 pps interactive ping */
     if ((step % 64u) == 0u) {
       assert(nw_awdl_proto_build_psf(&apple_peer, ticks * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
@@ -1585,7 +1628,7 @@ static void awdl_cd88at_roc_slot_bound_and_sta_coex_regression(struct net_device
       else if (hw_roc_freq == 2437u) rocs_6++;
     }
   }
-  assert(rocs_149 == 4u && rocs_6 <= 1u && max_idle_dwell <= 36u);
+  assert(rocs_149 >= 2u && rocs_149 <= 3u && rocs_6 <= 1u && max_idle_dwell <= 36u);
 
   assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
   nw_mainline_run();
@@ -1778,8 +1821,10 @@ static void wifi_perf_cd88aw_regression(struct net_device *dev) {
          (p[14 + 40 + 8 + 6] != 0 || p[14 + 40 + 8 + 7] != 0));
   kfree_skb(tx_udp6_ext);
 
-  /* 3. Sustained bulk-download AWDL backoff: >= 500 frames/250 ms sets bulk_throughput
-   *    and widens idle off-channel ROC gap to 2000 ms (>= 96% home airtime across 2.2 s). */
+  /* 3. Sustained bulk-download AWDL backoff (cd88ax): >= 500 frames/250 ms sets bulk_throughput
+   *    and widens settled idle off-channel ROC gap to 8000 ms (>99% home airtime across 8.3 s),
+   *    while a fresh changed set_service_tlvs() drops to 1000 ms discovery boost and active AWDL TX
+   *    snaps immediately to 96 ms! */
   authorized_fixture();
   lx_shared_spin_lock(&boundary_lock);
   status.freq_mhz = 5180u;
@@ -1791,12 +1836,17 @@ static void wifi_perf_cd88aw_regression(struct net_device *dev) {
   nw_mainline_run();
   if (hw_roc_running) simulate_hw_roc_expire();
   nw_mainline_run();
+  /* Advance past 3000 ms initial discovery boost and run one ROC to anchor last_offchan_roc_end_ms. */
+  ticks += 3200u;
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
   nw_wifi_stats.frames += NW_STA_BULK_THRESHOLD;
   struct nw_sta_coex_state coex;
   nw_mainline_p2p_coex_get(&coex);
   assert(coex.connected && coex.high_throughput && coex.bulk_throughput);
   unsigned bulk_offchan_rocs = 0u, bulk_home_ticks = 0u, bulk_total_ticks = 0u, bulk_roc_age = 0u;
-  for (unsigned step = 0u; step < 140u; step++) { /* 140 * 16 = 2240 ms */
+  for (unsigned step = 0u; step < 520u; step++) { /* 520 * 16 = 8320 ms */
     if ((step % 4u) == 0u) nw_wifi_stats.frames += 200u; /* ~3125 pps sustained bulk download */
     ticks += 16u;
     if (hw_roc_running) {
@@ -1819,7 +1869,65 @@ static void wifi_perf_cd88aw_regression(struct net_device *dev) {
     }
   }
   assert(bulk_offchan_rocs <= 1u);
-  assert(bulk_home_ticks * 100u >= bulk_total_ticks * 96u);
+  assert(bulk_home_ticks * 100u >= bulk_total_ticks * 98u);
+
+  /* Fresh changed service_tlvs mid-bulk-download drops bulk gap to 1000 ms (not 8000 ms). */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  u8 bulk_boost_tlv[6] = { 0x02u, 0x03u, 0x00u, 0x41u, 0x42u, 0x43u };
+  assert(nw_wifi_awdl_set_service_tlvs(bulk_boost_tlv, sizeof(bulk_boost_tlv)) == 0);
+  unsigned boost_rocs = 0u;
+  for (unsigned step = 0u; step < 120u; step++) { /* 1920 ms (< 8000 ms, > 1000 ms) */
+    if ((step % 4u) == 0u) nw_wifi_stats.frames += 200u;
+    ticks += 16u;
+    if (hw_roc_running) simulate_hw_roc_expire();
+    unsigned prev_starts = hw_roc_starts;
+    nw_mainline_run();
+    if (hw_roc_starts > prev_starts && hw_roc_freq != 5180u) boost_rocs++;
+  }
+  assert(boost_rocs >= 1u);
+
+  /* 4. Settled interactive 5 GHz en0 ch 6 throttle (4000 ms) with 0 peers must NOT wedge 5 GHz idle_sweep. */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  ticks += 300u;
+  nw_mainline_run(); /* roll over 250 ms sample window */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  ticks += 3500u; /* expire discovery boost + bulk/high throughput holds */
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  nw_mainline_p2p_coex_get(&coex);
+  assert(coex.connected && !coex.sta_active && !coex.high_throughput && !coex.bulk_throughput);
+  unsigned ch6_seen = 0u, ch5g_seen = 0u, sweep_roc_age = 0u;
+  for (unsigned step = 0u; step < 240u; step++) { /* 3840 ms (< 4000 ms ch 6 throttle) */
+    if ((step % 16u) == 0u) nw_wifi_stats.frames += 4u; /* steady interactive ping -> sta_active */
+    ticks += 16u;
+    if (hw_roc_running) {
+      sweep_roc_age += 16u;
+      if (sweep_roc_age >= hw_roc_last_duration) {
+        simulate_hw_roc_expire();
+        sweep_roc_age = 0u;
+      }
+    }
+    unsigned prev_starts = hw_roc_starts;
+    nw_mainline_run();
+    if (hw_roc_starts > prev_starts) {
+      sweep_roc_age = 0u;
+      assert(hw_roc_last_duration <= 36u);
+      if (hw_roc_freq == 2437u) ch6_seen++;
+      else if (hw_roc_freq >= 4900u) ch5g_seen++;
+    }
+  }
+  assert(ch6_seen <= 1u && ch5g_seen >= 2u);
+
+  /* 5. 2048-slot / 4 MiB TX ring burst absorption: enqueue 1500 frames (> old 1024 cap) without -ENOBUFS. */
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  for (unsigned i = 0u; i < 1500u; i++) {
+    assert(nw_wifi_tx(ethernet, sizeof(ethernet)) == 0);
+  }
+  while (nw_mainline_tx_pending()) transmit();
+
   assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
   nw_mainline_run();
   nw_wifi_disconnect();

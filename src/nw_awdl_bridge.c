@@ -38,18 +38,25 @@
 #define NW_AWDL_TX_MIN_REMAIN_MS      14u
 #define NW_AWDL_ROC_SW_GRACE_MS       150u
 /* Home-channel time between two AWDL ROCs while en0 is associated:
- * 56 ms (< 1 slot = 65.5 ms) lets canonical CN/global 1-slot-apart discovery windows
- * (slot 0->2 and slot 8->10) all fire when en0 is quiet; interactive STA traffic skips
- * redundant slot 0 and throttles ch 6 to <=1/2s so ch 149 slots 2 & 10 still fire at >85%
- * home airtime; high_throughput STA enforces 640 ms idle (>93% home airtime for AirPlay)
- * and >= 96 ms during active AWDL transfer. */
-#define NW_AWDL_STA_ROC_MIN_GAP_MS    56u
-#define NW_AWDL_STA_IDLE_ROC_GAP_MS   192u
-#define NW_AWDL_STA_STREAM_ROC_GAP_MS 640u
-#define NW_AWDL_STA_BULK_ROC_GAP_MS   2000u
-#define NW_AWDL_STA_STREAM_XFER_GAP_MS 96u
-#define NW_AWDL_STA_ESCALATED_GAP_MS  32u
-#define NW_AWDL_STA_CH6_THROTTLE_MS   2000u
+ *   - Pure idle en0 (!sta_active) or active discovery boost (first 3 s after enable /
+ *     changed service TLVs) or pending TX: 56 ms (peers > 0) / 192 ms (peers == 0) so
+ *     AirDrop discovery completes in < 1 s with zero NDP timeout regressions.
+ *   - Interactive STA (sta_active: ping / SSH / web, settled AWDL idle):
+ *     960 ms (~1 brief <=36 ms probe per 1048 ms superframe; >93% home airtime, 5x margin
+ *     inside the 5000 ms peer expiry window) with 2.4 GHz ch 6 throttled to <= 1 / 4 s.
+ *   - high_throughput STA (AirPlay / streaming): 1000 ms idle (>95% home airtime) and 96 ms
+ *     balanced gap during active AWDL transfer.
+ *   - bulk_throughput STA (downloads / iperf3 >= 500 frames/250 ms): 8000 ms idle (>99.1% home
+ *     airtime), dropping immediately to 1000 ms on fresh discovery boost and 96 ms on AWDL TX/RX. */
+#define NW_AWDL_STA_ROC_MIN_GAP_MS      56u
+#define NW_AWDL_STA_IDLE_ROC_GAP_MS    192u
+#define NW_AWDL_STA_QUIET_ROC_GAP_MS   960u
+#define NW_AWDL_STA_STREAM_ROC_GAP_MS 1000u
+#define NW_AWDL_STA_BULK_ROC_GAP_MS   8000u
+#define NW_AWDL_STA_STREAM_XFER_GAP_MS  96u
+#define NW_AWDL_STA_ESCALATED_GAP_MS    32u
+#define NW_AWDL_STA_CH6_THROTTLE_MS   4000u
+#define NW_AWDL_DISCOVERY_BOOST_MS    3000u
 #define NW_AWDL_DIAG_INTERVAL_MS      30000u
 #define NW_AWDL_UC_HOLD_MAX_MS        700u
 #define NW_AWDL_DATA_RX_DEDUP_SLOTS   16u
@@ -116,6 +123,7 @@ struct nw_awdl_runtime {
   uint64_t last_offchan_roc_end_ms;
   uint64_t offchan_gap_until_ms;
   uint64_t last_ch6_roc_ms;
+  uint64_t discovery_boost_until_ms;
   uint32_t last_home_freq_mhz;
   uint32_t idle_sweep_freqs[4];
   uint8_t idle_sweep_count;
@@ -577,26 +585,32 @@ static void awdl_hw_on_roc_ended(void *ctx, uint64_t cookie, uint32_t freq_mhz,
 
 static uint32_t awdl_offchan_roc_gap_ms(const struct nw_sta_coex_state *coex,
                                         uint32_t target_freq_mhz, bool escalated,
-                                        uint8_t peer_count, bool has_pending_tx) {
+                                        uint8_t peer_count, bool has_pending_tx,
+                                        bool discovery_boost) {
   if (!coex || !coex->connected || coex->home_freq_mhz == 0u ||
       target_freq_mhz == 0u || target_freq_mhz == coex->home_freq_mhz)
     return 0u;
   if (coex->bulk_throughput && !escalated && !has_pending_tx) {
-    /* Sustained STA bulk transfer while AWDL is idle: keep >97.5% home airtime
-     * so TCP cwnd does not repeatedly collapse during downloads; snaps back to
-     * 96 ms immediately if AWDL starts an active transfer. */
-    return NW_AWDL_STA_BULK_ROC_GAP_MS;
+    /* Sustained STA bulk transfer while AWDL is idle: keep >99.1% home airtime
+     * so TCP cwnd does not repeatedly collapse during downloads; fresh BLE/UI
+     * discovery boost drops to 1000 ms and active AWDL transfer snaps to 96 ms. */
+    return discovery_boost ? NW_AWDL_STA_STREAM_ROC_GAP_MS
+                           : NW_AWDL_STA_BULK_ROC_GAP_MS;
   }
   if (coex->high_throughput) {
     /* Never let AWDL escalation override STA high_throughput down to 32 ms: keep
-     * 640 ms when AWDL is idle (>93% home airtime for AirPlay/streaming) and
+     * 1000 ms when AWDL is idle (>95% home airtime for AirPlay/streaming) and
      * >= 96 ms balanced home gap during active AWDL transfer. */
     return (escalated || has_pending_tx) ? NW_AWDL_STA_STREAM_XFER_GAP_MS
                                          : NW_AWDL_STA_STREAM_ROC_GAP_MS;
   }
   if (escalated)
     return NW_AWDL_STA_ESCALATED_GAP_MS;
-  return (peer_count > 0u || has_pending_tx) ? NW_AWDL_STA_ROC_MIN_GAP_MS : NW_AWDL_STA_IDLE_ROC_GAP_MS;
+  if (has_pending_tx)
+    return NW_AWDL_STA_ROC_MIN_GAP_MS;
+  if (coex->sta_active && !discovery_boost)
+    return NW_AWDL_STA_QUIET_ROC_GAP_MS;
+  return peer_count > 0u ? NW_AWDL_STA_ROC_MIN_GAP_MS : NW_AWDL_STA_IDLE_ROC_GAP_MS;
 }
 
 /* Count only off-channel frequencies in chanseq (!= home_freq_mhz): including
@@ -1071,6 +1085,7 @@ static void awdl_apply_config_if_needed(void) {
     }
     rt->p2p_vdev_id = NW_P2P_VDEV_INVALID;
     rt->last_diag_log_ms = now_ms;
+    rt->discovery_boost_until_ms = now_ms + NW_AWDL_DISCOVERY_BOOST_MS;
     nw_awdl_proto_init(&rt->proto, mac, now_ms);
     rt->last_mif_slot = 0xffu;
     /* Prefer real Apple peers (metric >= 60) as AWDL Master so they anchor TSF
@@ -1758,42 +1773,50 @@ void nw_awdl_bridge_step(void) {
       if (roc->state == NW_ROC_IDLE) {
         uint64_t req_now_ms = lx_now_ms();
         bool has_pending_tx = (af_head_freq != 0u || has_tx_data);
+        bool discovery_boost = rt->discovery_boost_until_ms > req_now_ms;
         uint32_t min_gap = awdl_offchan_roc_gap_ms(&coex, target_freq, escalated,
-                                                   peer_count, has_pending_tx);
+                                                   peer_count, has_pending_tx,
+                                                   discovery_boost);
         bool idle_discovery = (peer_count == 0u && !escalated && !has_pending_tx &&
                                coex.connected && coex.home_freq_mhz != 0u &&
                                target_freq != coex.home_freq_mhz);
+        bool offchan_sta = coex.connected && coex.home_freq_mhz != 0u && target_freq != coex.home_freq_mhz;
+        bool sta_protect = offchan_sta && (coex.sta_active || coex.high_throughput) &&
+                           !escalated && !has_pending_tx && peer_count > 0u;
+        bool skip_redundant_slot0 = sta_protect && slot_freq == target_freq && cur_slot == 0u &&
+                                    idle_ch2 == nw_awdl_freq_to_chan(target_freq);
+        bool ch6_throttled_now = offchan_sta && !escalated && !has_pending_tx && !discovery_boost &&
+                                 (coex.sta_active || coex.high_throughput) &&
+                                 (peer_count > 0u || coex.home_freq_mhz >= 4900u) &&
+                                 rt->last_ch6_roc_ms != 0u && req_now_ms >= rt->last_ch6_roc_ms &&
+                                 (req_now_ms - rt->last_ch6_roc_ms) < NW_AWDL_STA_CH6_THROTTLE_MS;
+        bool skip_ch6_throttle = ch6_throttled_now && target_freq == NW_AWDL_SOCIAL_CH_6_MHZ;
+        if (idle_discovery && ch6_throttled_now && !awdl_idle_sweep_seen(rt, NW_AWDL_SOCIAL_CH_6_MHZ)) {
+          /* Do not let throttled 2.4 GHz ch 6 stall the 5 GHz idle social sweep. */
+          awdl_idle_sweep_note(rt, NW_AWDL_SOCIAL_CH_6_MHZ, idle_unique_offchans);
+        }
         bool sweep_skip = idle_discovery && idle_unique_offchans > 1u &&
                           awdl_idle_sweep_seen(rt, target_freq);
         bool gap_blocked = min_gap > 0u &&
                            rt->last_offchan_roc_end_ms != 0u &&
                            req_now_ms >= rt->last_offchan_roc_end_ms &&
                            (req_now_ms - rt->last_offchan_roc_end_ms) < (uint64_t)min_gap;
-        bool offchan_sta = coex.connected && coex.home_freq_mhz != 0u && target_freq != coex.home_freq_mhz;
-        bool sta_protect = offchan_sta && (coex.sta_active || coex.high_throughput) &&
-                           !escalated && !has_pending_tx && peer_count > 0u;
-        bool skip_redundant_slot0 = sta_protect && slot_freq == target_freq && cur_slot == 0u &&
-                                    idle_ch2 == nw_awdl_freq_to_chan(target_freq);
-        bool skip_ch6_throttle = offchan_sta && target_freq == NW_AWDL_SOCIAL_CH_6_MHZ &&
-                                 peer_count > 0u && !has_pending_tx &&
-                                 (coex.sta_active || coex.high_throughput) &&
-                                 rt->last_ch6_roc_ms != 0u && req_now_ms >= rt->last_ch6_roc_ms &&
-                                 (req_now_ms - rt->last_ch6_roc_ms) < NW_AWDL_STA_CH6_THROTTLE_MS;
         bool isolated_slot = (slot_freq != 0u && target_freq == slot_freq && next_slot_freq != target_freq);
         bool skip_late_slot = isolated_slot && !idle_discovery && slot_rem_ms < NW_AWDL_MIN_LAUNCH_SLOT_MS;
         if (gap_blocked) {
           rt->offchan_gap_until_ms = rt->last_offchan_roc_end_ms + (uint64_t)min_gap;
         } else if (!sweep_skip && !skip_redundant_slot0 && !skip_ch6_throttle && !skip_late_slot) {
           uint32_t req_dwell = target_dwell;
-          if (idle_discovery && !coex.high_throughput &&
+          if (idle_discovery && !coex.sta_active && !coex.high_throughput &&
               req_dwell < NW_AWDL_IDLE_DISCOVERY_DWELL) {
             req_dwell = NW_AWDL_IDLE_DISCOVERY_DWELL;
+          } else if (offchan_sta && !escalated && !has_pending_tx &&
+                     (coex.sta_active || coex.high_throughput)) {
+            if (isolated_slot && slot_rem_ms < req_dwell) req_dwell = slot_rem_ms;
+            if (req_dwell > NW_AWDL_MIN_ROC_DWELL) req_dwell = NW_AWDL_MIN_ROC_DWELL;
           } else if (isolated_slot) {
             /* Strictly bound isolated 64 TU slot ROC to remaining slot time (no slot + 1 overrun). */
             req_dwell = slot_rem_ms;
-            if (sta_protect && req_dwell > NW_AWDL_MIN_ROC_DWELL) {
-              req_dwell = NW_AWDL_MIN_ROC_DWELL;
-            }
           } else if (slot_freq != 0u && next_slot_freq == target_freq) {
             /* Consecutive same-channel slots: keep enough headroom for channel-switch latency + coalesce. */
             if (req_dwell < NW_AWDL_CONSEC_MIN_ROC_DWELL) req_dwell = NW_AWDL_CONSEC_MIN_ROC_DWELL;
@@ -2240,6 +2263,7 @@ int nw_wifi_awdl_tx_action(const uint8_t *dst_mac, uint32_t freq_mhz,
   memcpy(slot->body, action_body, len);
   rt->af_tx_tail = (rt->af_tx_tail + 1u) % NW_AWDL_ACTION_TX_RING_SLOTS;
   rt->af_tx_count++;
+  rt->discovery_boost_until_ms = lx_now_ms() + NW_AWDL_DISCOVERY_BOOST_MS;
   rt->tx_kick = true;
   lx_shared_spin_unlock(&g_awdl_lock);
   return 0;
@@ -2261,11 +2285,16 @@ int nw_wifi_awdl_set_service_tlvs(const uint8_t *tlvs, size_t len) {
   awdl_lock_ensure();
   uint8_t *old = NULL;
   lx_shared_spin_lock(&g_awdl_lock);
+  bool changed = (len != (size_t)g_awdl_cfg.service_tlv_len) ||
+                 (len > 0u && (!g_awdl_cfg.service_tlvs || memcmp(tlvs, g_awdl_cfg.service_tlvs, len) != 0));
   old = g_awdl_cfg.service_tlvs;
   g_awdl_cfg.service_tlvs = copy;
   g_awdl_cfg.service_tlv_len = (uint16_t)len;
   if (g_awdl_rt) {
     (void)nw_awdl_proto_set_service_tlvs(&g_awdl_rt->proto, copy, len);
+    if (changed && len > 0u) {
+      g_awdl_rt->discovery_boost_until_ms = lx_now_ms() + NW_AWDL_DISCOVERY_BOOST_MS;
+    }
   }
   lx_shared_spin_unlock(&g_awdl_lock);
   if (old) kfree(old);

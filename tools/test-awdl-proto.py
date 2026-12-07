@@ -110,7 +110,11 @@ for needle in (
     "void nw_awdl_mon_stat_hook(",
     "NW_AWDL_STA_STREAM_XFER_GAP_MS",
     "nw_awdl_proto_note_rx_eth",
-    "#define NW_AWDL_STA_STREAM_ROC_GAP_MS 640u",
+    "#define NW_AWDL_STA_QUIET_ROC_GAP_MS   960u",
+    "#define NW_AWDL_STA_STREAM_ROC_GAP_MS 1000u",
+    "#define NW_AWDL_STA_BULK_ROC_GAP_MS   8000u",
+    "#define NW_AWDL_DISCOVERY_BOOST_MS    3000u",
+    "discovery_boost_until_ms",
     "awdl_hw_set_rx_filter(rt, 0);",
 ):
     if needle not in bridge_src:
