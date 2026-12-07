@@ -41,10 +41,11 @@
  * 56 ms (< 1 slot = 65.5 ms) lets canonical CN/global 1-slot-apart discovery windows
  * (slot 0->2 and slot 8->10) all fire when en0 is quiet; interactive STA traffic skips
  * redundant slot 0 and throttles ch 6 to <=1/2s so ch 149 slots 2 & 10 still fire at >85%
- * home airtime; high_throughput STA enforces 250 ms idle and >= 96 ms during active transfer. */
+ * home airtime; high_throughput STA enforces 640 ms idle (>93% home airtime for AirPlay)
+ * and >= 96 ms during active AWDL transfer. */
 #define NW_AWDL_STA_ROC_MIN_GAP_MS    56u
 #define NW_AWDL_STA_IDLE_ROC_GAP_MS   192u
-#define NW_AWDL_STA_STREAM_ROC_GAP_MS 250u
+#define NW_AWDL_STA_STREAM_ROC_GAP_MS 640u
 #define NW_AWDL_STA_STREAM_XFER_GAP_MS 96u
 #define NW_AWDL_STA_ESCALATED_GAP_MS  32u
 #define NW_AWDL_STA_CH6_THROTTLE_MS   2000u
@@ -563,6 +564,14 @@ static void awdl_hw_on_roc_ended(void *ctx, uint64_t cookie, uint32_t freq_mhz,
     rt->last_offchan_roc_end_ms = lx_now_ms();
   }
   awdl_clear_hw_roc_state(rt);
+  int rxcfg_now = 0;
+  lx_shared_spin_lock(&g_awdl_lock);
+  rxcfg_now = rt->rxcfg;
+  lx_shared_spin_unlock(&g_awdl_lock);
+  if (rt->p2p_started && rt->rx_filter_mode > 0 &&
+      (rxcfg_now & (NW_AWDL_RXCFG_AWDL_ONLY | NW_AWDL_RXCFG_MONVDEV)) == 0) {
+    awdl_hw_set_rx_filter(rt, 0);
+  }
 }
 
 static uint32_t awdl_offchan_roc_gap_ms(const struct nw_sta_coex_state *coex,
@@ -573,7 +582,8 @@ static uint32_t awdl_offchan_roc_gap_ms(const struct nw_sta_coex_state *coex,
     return 0u;
   if (coex->high_throughput) {
     /* Never let AWDL escalation override STA high_throughput down to 32 ms: keep
-     * 250 ms when AWDL is idle and >= 96 ms balanced home gap during active transfer. */
+     * 640 ms when AWDL is idle (>93% home airtime for AirPlay/streaming) and
+     * >= 96 ms balanced home gap during active AWDL transfer. */
     return (escalated || has_pending_tx) ? NW_AWDL_STA_STREAM_XFER_GAP_MS
                                          : NW_AWDL_STA_STREAM_ROC_GAP_MS;
   }
@@ -1616,18 +1626,24 @@ void nw_awdl_bridge_step(void) {
     lx_log(6, "awdl: rxcfg %d", rxcfg_now);
   }
   /* WCN7850 3-mode RXDMA filter:
-   *   mode 1: FP data + FP/MD/MO ACTION & ACTION_NOACK only (zero data flood)
-   *   mode 2: mode 1 + MD/MO unassociated data frames, only while peers exist AND a ROC holds the radio on an
-   *           AWDL channel other than en0's. With the monitor vdev up, MO data on the home channel is every
-   *           other station's traffic in the BSS, which floods the shared RX buffers and stalls en0. */
+   *   mode 0: rxmon_disable = true + stock ath12k_dp_rxdma_ring_sel_config_wcn7850 (native 4-ring REO)
+   *           whenever en0 is associated and no AWDL ROC holds the radio (unless continuous monvdev).
+   *           Leaving mode 1 armed between ROCs diverts en0 STA frames out of REO into
+   *           rxdma_err_dst_ring, capping en0 at ~5 Mbps and stalling AirPlay.
+   *   mode 1: FP data + FP/MD/MO ACTION & ACTION_NOACK only (active home-ch or idle-discovery ROC)
+   *   mode 2: mode 1 + MO unassociated data frames, only while peers exist AND a ROC holds the radio on
+   *           an AWDL channel other than en0's (or in awdl-only mode). */
   /* AWDL-only (kern.unixnu_awdl_rxcfg bit 15): while the radio is on and en0 is neither associated nor joining,
    * AWDL keeps hopping and a monitor vdev stays up, so Apple peers' frames are received; there is no station
    * traffic for the monitor vdev to take away. Joining a network or switching the radio off ends it. */
   bool awdl_only = (rxcfg_now & NW_AWDL_RXCFG_AWDL_ONLY) != 0 && coex.radio_enabled && !coex.sleeping &&
                    !coex.connected && !coex.authenticating;
-  bool on_awdl_channel = rt->hw_roc_active && rt->hw_roc_ready && rt->hw_roc_freq_mhz != 0u &&
-                         (awdl_only || rt->hw_roc_freq_mhz != rt->last_home_freq_mhz);
-  int want_rx_mode = (peer_count > 0u && (on_awdl_channel || awdl_only)) ? 2 : 1;
+  bool roc_ready = rt->hw_roc_active && rt->hw_roc_ready && rt->hw_roc_freq_mhz != 0u;
+  bool on_awdl_channel = roc_ready && (awdl_only || rt->hw_roc_freq_mhz != rt->last_home_freq_mhz);
+  bool monvdev_cont = rt->p2p_started && coex.connected && (rxcfg_now & NW_AWDL_RXCFG_MONVDEV) != 0;
+  int want_rx_mode = awdl_only ? (peer_count > 0u ? 2 : 1)
+                   : roc_ready ? ((peer_count > 0u && on_awdl_channel) ? 2 : 1)
+                   : (monvdev_cont ? 1 : 0);
   if (rt->p2p_started) {
     awdl_hw_set_rx_filter(rt, want_rx_mode);
   }
@@ -1794,9 +1810,12 @@ void nw_awdl_bridge_step(void) {
              * transmit with full dwell margin instead of waiting for the next slot. */
             nw_awdl_bridge_drain_scan_events();
             if (rt->p2p_started && rt->rx_filter_mode < 0) {
-              bool roc_offchan = rt->hw_roc_active && rt->hw_roc_ready && rt->hw_roc_freq_mhz != 0u &&
-                                 (awdl_only || rt->hw_roc_freq_mhz != rt->last_home_freq_mhz);
-              awdl_hw_set_rx_filter(rt, (peer_count > 0u && (roc_offchan || awdl_only)) ? 2 : 1);
+              bool roc_ready_now = rt->hw_roc_active && rt->hw_roc_ready && rt->hw_roc_freq_mhz != 0u;
+              bool roc_offchan = roc_ready_now && (awdl_only || rt->hw_roc_freq_mhz != rt->last_home_freq_mhz);
+              int sync_mode = awdl_only ? (peer_count > 0u ? 2 : 1)
+                            : roc_ready_now ? ((peer_count > 0u && roc_offchan) ? 2 : 1)
+                            : (monvdev_cont ? 1 : 0);
+              awdl_hw_set_rx_filter(rt, sync_mode);
             }
           }
         }

@@ -1026,7 +1026,7 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
 
   /* Responsive STA activity thresholds: 1 frame/250 ms stays idle, >= 2 frames/250 ms (ping!)
    * trips interactive sta_active, and >= 16 frames/250 ms (64 pps) trips high_throughput and
-   * enforces the 250 ms home-channel gap while unescalated! */
+   * enforces the 640 ms home-channel gap while unescalated! */
   nw_wifi_stats.frames += 1u;
   struct nw_sta_coex_state coex_snap;
   nw_mainline_p2p_coex_get(&coex_snap);
@@ -1037,10 +1037,10 @@ static void awdl_cd88l_fixes_regression(struct net_device *dev) {
   nw_wifi_stats.frames += 16u;
   nw_mainline_p2p_coex_get(&coex_snap);
   assert(coex_snap.connected && coex_snap.sta_active && coex_snap.high_throughput && coex_snap.home_freq_mhz == 5180u);
-  ticks += 160u; /* > 128 ms idle gap, but < 250 ms streaming gap */
+  ticks += 500u; /* > 250 ms old gap, but < 640 ms streaming gap */
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end && p2p_roc.state == NW_ROC_IDLE);
-  ticks += 120u; /* now >= 250 ms since last off-channel ROC end -> allowed! */
+  ticks += 160u; /* now 660 ms >= 640 ms since last off-channel ROC end -> allowed! */
   nw_mainline_run();
   assert(hw_roc_starts == starts_after_end + 1u && p2p_roc.state == NW_ROC_ON_CHANNEL);
   /* Precedence guard: even when AWDL is escalated (TCP SYN) during STA high_throughput,
@@ -1211,12 +1211,17 @@ static void awdl_cd88n_airdrop_discovery_regression(struct net_device *dev) {
     assert(hw_roc_starts == starts_guard && p2p_roc.state == NW_ROC_IDLE);
   }
 
-  /* Peer expiry (5 s) drops RXDMA filter back 2 -> 1 cleanly. */
+  /* Peer expiry (5 s) drops RXDMA filter back to 1 (during ROC) or 0 (native REO when idle). */
   ticks += 5500u;
   if (hw_roc_running) simulate_hw_roc_expire();
   nw_mainline_run();
   nw_wifi_awdl_status_get(&st);
-  assert(st.peer_count == 0u && st.is_master == 1u && awdl_rx_filter_state == 1);
+  assert(st.peer_count == 0u && st.is_master == 1u && awdl_rx_filter_state == (hw_roc_running ? 1 : 0));
+  if (hw_roc_running) {
+    simulate_hw_roc_expire();
+    nw_mainline_run();
+  }
+  assert(!hw_roc_running && awdl_rx_filter_state == 0);
 
   /* Clean teardown drops RXDMA filter 1 -> 0 with zero leaks. */
   assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
@@ -1440,16 +1445,17 @@ static void awdl_cd88am_unicast_gating_regression(struct net_device *dev) {
   assert(nw_awdl_bridge_ua_stats_get(&p2) == 0);
   assert(p2.txd_group == p0.txd_group + 10u);
 
-  /* Regression (cd88ao / Root Cause #7): when peer_count drops to 0 (want_rx_mode stays 1),
-   * every subsequent ROC FOREIGN_CHAN ready edge MUST re-apply HTT_RX_RING_SELECTION_CFG(1)
-   * because WCN7850 firmware resets HAL_RXDMA_BUF MO filtering across ROC scan transitions. */
+  /* Regression (cd88ao / cd88av): when peer_count drops to 0 and no ROC is active,
+   * HTT_RX_RING_SELECTION_CFG MUST restore to mode 0 (native 4-ring REO for en0),
+   * and every subsequent ROC FOREIGN_CHAN ready edge MUST re-apply mode 1. */
   if (hw_roc_running) simulate_hw_roc_expire();
-  ticks += 6000u; /* expire all peers so peer_count == 0 and want_rx_mode stays 1 */
+  ticks += 6000u; /* expire all peers so peer_count == 0 */
   nw_mainline_run();
   nw_wifi_awdl_status_get(&st);
-  assert(st.peer_count == 0u && awdl_rx_filter_state == 1);
+  assert(st.peer_count == 0u && awdl_rx_filter_state == (hw_roc_running ? 1 : 0));
   if (hw_roc_running) simulate_hw_roc_expire();
   nw_mainline_run();
+  assert(!hw_roc_running && awdl_rx_filter_state == 0);
   unsigned rxf_before_roc = awdl_rx_filter_calls;
   ticks += 1024u; /* align to an active idle discovery slot past offchan gap */
   while (!hw_roc_running && ticks < t0 + 16000u) {
@@ -1581,6 +1587,126 @@ static void awdl_cd88at_roc_slot_bound_and_sta_coex_regression(struct net_device
   nw_awdl_bridge_register_rx_filter(NULL, NULL);
   assert(interfaces == interfaces_before && awdl_rx_filter_state == 0 && p2p_roc.state == NW_ROC_IDLE && warn_count == 0);
 }
+
+static void awdl_cd88av_reo_restore_and_stream_coex_regression(struct net_device *dev) {
+  (void)dev;
+  unsigned interfaces_before = interfaces;
+  nw_awdl_bridge_register_rx_filter(mock_awdl_rx_filter, NULL);
+  hw_roc_starts = hw_roc_cancels = hw_roc_last_duration = hw_roc_min_duration = 0;
+  hw_roc_running = false; hw_roc_freq = 0;
+  mock_roc_switch_delay_ms = 0; mock_roc_defer_ready = false;
+  awdl_rx_filter_state = 0; awdl_rx_filter_calls = 0;
+  warn_count = 0;
+
+  /* 1. Associate STA en0 on ch 44 (5220 MHz), Apple CN peer on ch 149 (5745 MHz).
+   *    Between ROCs, RXDMA filter MUST drop to mode 0 (native 4-ring REO); during
+   *    off-channel ch 149 ROC with peer it rises to mode 2; on isolated slot end
+   *    cancel (L1962) it MUST restore to mode 0 immediately in the same step! */
+  authorized_fixture();
+  lx_shared_spin_lock(&boundary_lock);
+  status.freq_mhz = 5220u;
+  lx_shared_spin_unlock(&boundary_lock);
+  assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, NULL) == 0);
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  assert(!hw_roc_running && awdl_rx_filter_state == 0);
+
+  struct nw_awdl_proto apple_peer;
+  const u8 apple_mac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x77};
+  assert(nw_awdl_proto_init(&apple_peer, apple_mac, ticks) == 0);
+  nw_awdl_proto_set_country(&apple_peer, "CN");
+  nw_awdl_proto_set_enabled(&apple_peer, true, NW_AWDL_OPER_MODE_AUTO, ticks);
+  apple_peer.election.self_metric = 520u;
+  apple_peer.election.master_metric = 520u;
+  u8 psf[NW_AWDL_MAX_FRAME_LEN];
+  size_t psf_len = 0u;
+  uint64_t t_base = ticks;
+  assert(nw_awdl_proto_build_psf(&apple_peer, t_base * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
+  assert(nw_awdl_mgmt_rx_hook(psf, psf_len, 5745u, -40, t_base * 1000ULL) == 1);
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  assert(!hw_roc_running && awdl_rx_filter_state == 0);
+
+  /* Enter isolated slot 2 (ch 149 != home ch 44) -> mode 2 while on-channel. */
+  ticks = t_base + 132u;
+  nw_mainline_run();
+  assert(hw_roc_running && hw_roc_freq == 5745u && awdl_rx_filter_state == 2);
+  /* Cross isolated slot 2 end into slot 3 (slot_freq == 0): immediate cancel MUST
+   * restore awdl_rx_filter_state -> 0 in the same step (not left stuck at 1 or 2)! */
+  ticks += 68u;
+  nw_mainline_run();
+  assert(!hw_roc_running && p2p_roc.state == NW_ROC_IDLE && awdl_rx_filter_state == 0);
+
+  /* 2. Home-channel ROC (en0 == 2437 MHz, slot 8 ch 6): rises 0 -> 1 during ROC,
+   *    then immediately drops 1 -> 0 on normal ROC completion. */
+  lx_shared_spin_lock(&boundary_lock);
+  status.freq_mhz = 2437u;
+  lx_shared_spin_unlock(&boundary_lock);
+  ticks = t_base + 526u; /* slot 8 (8 * 65.536 = 524.288 ms, ch 6) */
+  nw_mainline_run();
+  assert(hw_roc_running && hw_roc_freq == 2437u && awdl_rx_filter_state == 1);
+  ticks += 66u; /* ROC completes as slot 8 ends into idle slot 9 */
+  simulate_hw_roc_expire();
+  nw_mainline_run();
+  assert(!hw_roc_running && awdl_rx_filter_state == 0);
+
+  /* 3. Sustained high_throughput STA streaming (AirPlay simulation on ch 44, >= 16
+   *    frames/250 ms, AWDL idle with CN peer): enforces >= 640 ms off-channel gap so
+   *    across 1.4 s at most 2 off-channel hops occur (>93% home airtime) AND rx filter
+   *    returns to mode 0 during EVERY home-channel tick! */
+  lx_shared_spin_lock(&boundary_lock);
+  status.freq_mhz = 5220u;
+  lx_shared_spin_unlock(&boundary_lock);
+  ticks = t_base + 1049u; /* next superframe boundary */
+  assert(nw_awdl_proto_build_psf(&apple_peer, ticks * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
+  assert(nw_awdl_mgmt_rx_hook(psf, psf_len, 5745u, -40, ticks * 1000ULL) == 1);
+  nw_mainline_run();
+  if (hw_roc_running) simulate_hw_roc_expire();
+  nw_mainline_run();
+  assert(!hw_roc_running && awdl_rx_filter_state == 0);
+
+  unsigned stream_offchan_rocs = 0u;
+  unsigned stream_home_ticks = 0u;
+  unsigned stream_total_ticks = 0u;
+  unsigned roc_age_ms = 0u;
+  for (unsigned step = 0u; step < 90u; step++) { /* 90 * 16 = 1440 ms */
+    if ((step % 4u) == 0u) nw_wifi_stats.frames += 8u; /* ~125 pps sustained AirPlay stream */
+    if ((step % 48u) == 0u) {
+      assert(nw_awdl_proto_build_psf(&apple_peer, ticks * 1000ULL, psf, sizeof(psf), &psf_len) == 0);
+      assert(nw_awdl_mgmt_rx_hook(psf, psf_len, 5745u, -40, ticks * 1000ULL) == 1);
+    }
+    ticks += 16u;
+    if (hw_roc_running) {
+      roc_age_ms += 16u;
+      if (roc_age_ms >= hw_roc_last_duration) {
+        simulate_hw_roc_expire();
+        roc_age_ms = 0u;
+      }
+    }
+    unsigned prev_starts = hw_roc_starts;
+    nw_mainline_run();
+    stream_total_ticks++;
+    if (hw_roc_starts > prev_starts) {
+      roc_age_ms = 0u;
+      if (hw_roc_freq != 5220u) stream_offchan_rocs++;
+    }
+    if (!hw_roc_running) {
+      assert(awdl_rx_filter_state == 0);
+      stream_home_ticks++;
+    }
+  }
+  assert(stream_offchan_rocs >= 1u && stream_offchan_rocs <= 2u);
+  assert(stream_home_ticks * 100u >= stream_total_ticks * 90u);
+
+  assert(nw_wifi_awdl_configure(0, NW_AWDL_OPER_MODE_OFF, NULL) == 0);
+  nw_mainline_run();
+  nw_wifi_disconnect();
+  nw_mainline_run();
+  nw_awdl_bridge_register_rx_filter(NULL, NULL);
+  assert(interfaces == interfaces_before && awdl_rx_filter_state == 0 && p2p_roc.state == NW_ROC_IDLE && warn_count == 0);
+}
 int main(void) {
   lx_plat = &platform; lx_root_init();
   fail_allocation = true; assert(nw_mainline_init() == -ENOMEM); nw_mainline_shutdown();
@@ -1643,6 +1769,7 @@ int main(void) {
   awdl_cd88n_airdrop_discovery_regression(dev);
   awdl_cd88am_unicast_gating_regression(dev);
   awdl_cd88at_roc_slot_bound_and_sta_coex_regression(dev);
+  awdl_cd88av_reo_restore_and_stream_coex_regression(dev);
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
   lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }

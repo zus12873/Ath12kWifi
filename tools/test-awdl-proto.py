@@ -110,6 +110,8 @@ for needle in (
     "void nw_awdl_mon_stat_hook(",
     "NW_AWDL_STA_STREAM_XFER_GAP_MS",
     "nw_awdl_proto_note_rx_eth",
+    "#define NW_AWDL_STA_STREAM_ROC_GAP_MS 640u",
+    "awdl_hw_set_rx_filter(rt, 0);",
 ):
     if needle not in bridge_src:
         raise SystemExit(f"FAIL: src/nw_awdl_bridge.c missing required invariant: {needle}")
@@ -170,6 +172,8 @@ if "HAL_RXDMA_MONITOR_STATUS" not in w7_dp_rx_src:
     raise SystemExit("FAIL: wifi7/dp_rx.c missing HAL_RXDMA_MONITOR_STATUS AWDL filter setup")
 if "nw_awdl_is_action_frame(" not in w7_dp_rx_src:
     raise SystemExit("FAIL: wifi7/dp_rx.c missing nw_awdl_is_action_frame RXDMA err capture")
+if "rx_status.flag &= ~RX_FLAG_DUP_VALIDATED;" not in w7_dp_rx_src:
+    raise SystemExit("FAIL: wifi7/dp_rx.c reinject path must clear RX_FLAG_DUP_VALIDATED (cd88av)")
 w7_dp_mon_src = (root / "out/ath12k-src/wifi7/dp_mon.c").read_text()
 if "nw_awdl_mon_stat_hook(" not in w7_dp_mon_src:
     raise SystemExit("FAIL: wifi7/dp_mon.c missing AWDL monitor-ring interception")
@@ -181,7 +185,13 @@ if w7_dp_mon_src.index("ath12k_dp_extract_rx_desc_data(") > w7_dp_mon_src.index(
     raise SystemExit("FAIL: wifi7/dp_mon.c AWDL interception must precede ath12k_dp_mon_rx_merg_msdus")
 if "num_rxdma_dst_ring" not in w7_dp_mon_src:
     raise SystemExit("FAIL: wifi7/dp_mon.c missing WCN7850 rxdma_err_dst_ring clamp")
-print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c/dp_rx.c/dp_mon.c cd88q invariants check")
+if "ath12k_wifi7_awdl_reinject_is_dup(" not in w7_dp_mon_src:
+    raise SystemExit("FAIL: wifi7/dp_mon.c missing per-MPDU reinject duplicate filter (cd88av)")
+if "if (ar->monitor_started) {\n\t\t\t\t\tif (ath12k_dp_mon_comp_ppduid(" not in w7_dp_mon_src:
+    raise SystemExit("FAIL: wifi7/dp_mon.c must guard ppdu_id mismatch stall behind ar->monitor_started (cd88av)")
+if "if (!ar->monitor_started && nw_awdl_bridge_is_active() && orig_budget > 0)" not in w7_dp_mon_src:
+    raise SystemExit("FAIL: wifi7/dp_mon.c must drain rxdma_err_dst_ring when status ring is empty (cd88av)")
+print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c/dp_rx.c/dp_mon.c cd88av invariants check")
 
 (out / "report.json").write_text(json.dumps({
     "passed": True,
@@ -201,6 +211,7 @@ print("PASS: nw_awdl_bridge.c and patched ath12k mac.c/wmi.c/hw.c/dp_rx.c/dp_mon
             root / "tools/patches/ath12k-awdl-live-bridge.patch",
             root / "tools/patches/ath12k-awdl-roc-nonblocking.patch",
             root / "tools/patches/ath12k-dp-peer-id-zero.patch",
+            root / "tools/patches/ath12k-awdl-reinject-dedup-and-mon-drain.patch",
         ]
     },
 }, indent=2) + "\n")
